@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0](https://github.com/structured-world/signature-primitives/compare/structured-base64-v0.32.0...structured-base64-v0.33.0) - 2026-11-29
+
+### Added
+
+- *(pkix)* verify bounded RSA signatures ([#400](https://github.com/structured-world/signature-primitives/pull/400))
+
 ## [0.32.0](https://github.com/structured-world/signature-primitives/compare/structured-base64-v0.31.3...structured-base64-v0.32.0) - 2026-11-27
 
 ### Added

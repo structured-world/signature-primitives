@@ -267,6 +267,26 @@ authority wrote them, and the SEC1 point split into its coordinates.
 `implicitCurve` and `specifiedCurve` are reported, not refused; the point at
 infinity and the hybrid form are refused.
 
+The optional `rsa` feature provides `rsa::verify_prehash` for the
+borrowed key and `rsa::verify_components` for unsigned big-endian
+components, such as XML `RSAKeyValue`. It verifies strict PKCS#1 v1.5
+or PSS with SHA-1, SHA-2 and SHA3, including an independent MGF1 digest
+and exact salt length. `rsa::Scheme::PssProfile` retains a parsed
+parameter profile and its work ceiling. Use the original SPKI and the
+existing PSS restriction checks to select an allowed key and scheme.
+
+Verification uses fixed stack scratch and no heap or randomness.
+The selected key width, arithmetic and encoding work are admitted
+before use. Limit the modulus and exponent to the deployment's policy
+and available stack. The backend supports moduli through 16384 bits
+and public exponents through 64 bits. Resource and input errors remain
+distinct from a signature mismatch.
+
+Use this verifier only when the caller selects the RustCrypto backend.
+For an external provider, send the entire signature operation to that
+provider. Backend selection also determines which engine computes the
+message digest and MGF1, including in FIPS deployments.
+
 For deferred curve/parameter queries, use
 `ec_key.parameters_execution_in(&current_work)` and charge before scanning.
 It preserves the actual parameter producer's cumulative ceiling, including an

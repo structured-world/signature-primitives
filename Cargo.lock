@@ -1107,9 +1107,12 @@ dependencies = [
 name = "structured-pkix"
 version = "0.32.0"
 dependencies = [
+ "crypto-bigint",
  "ml-dsa",
  "p256",
  "sha1",
+ "sha2",
+ "sha3",
  "structured-asn1",
  "structured-email-address",
  "unicode-bidi",

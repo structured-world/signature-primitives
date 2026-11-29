@@ -15,8 +15,13 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 default = []
 std = ["structured-asn1/std"]
 alloc = ["structured-asn1/alloc"]
+rsa = ["dep:crypto-bigint", "dep:sha1", "dep:sha2", "dep:sha3"]
 
 [dependencies]
+crypto-bigint = { version = "0.7", default-features = false, optional = true }
+sha1 = { version = "0.11", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+sha3 = { version = "0.12", default-features = false, optional = true }
 structured-asn1 = { version = "0.32.0", path = "../structured-asn1", default-features = false }
 unicode-normalization = { version = "0.1", default-features = false }
 unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }

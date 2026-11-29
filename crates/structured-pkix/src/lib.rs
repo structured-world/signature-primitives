@@ -48,6 +48,8 @@ pub mod path;
 pub mod policy;
 pub mod qualified;
 pub mod revocation;
+#[cfg(feature = "rsa")]
+pub mod rsa;
 pub mod signature;
 pub mod temporal;
 pub mod time;

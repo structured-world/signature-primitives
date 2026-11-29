@@ -46,6 +46,8 @@ impl<'a> Magnitude<'a> {
 /// The two components of an RSA public key, as the certificate wrote them.
 #[derive(Debug, Clone, Copy)]
 pub struct PublicKey<'a> {
+    #[cfg(feature = "rsa")]
+    pub(crate) parser: &'a structured_asn1::Parser,
     element: Element<'a>,
     modulus: Magnitude<'a>,
     exponent: Magnitude<'a>,
@@ -137,6 +139,8 @@ pub fn read<'a, W: Work>(key: PublicKeyInfo<'a>, execution: &W) -> Result<Public
         return Err(Error::new(ErrorCode::TrailingData, FIELD, fields.offset()));
     }
     Ok(PublicKey {
+        #[cfg(feature = "rsa")]
+        parser: reader.parser(),
         element,
         modulus,
         exponent,

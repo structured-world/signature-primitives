@@ -16,7 +16,7 @@ const FIELD: &str = "algorithm.pss.profile";
 /// Only trailer 1 is recognized; its original written/default form is retained.
 #[derive(Debug, Clone, Copy)]
 pub struct Profile<'a> {
-    parser: &'a Parser,
+    pub(crate) parser: &'a Parser,
     element: Element<'a>,
     hash: digest::Algorithm,
     mask_hash: digest::Algorithm,

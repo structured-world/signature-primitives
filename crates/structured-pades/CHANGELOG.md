@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.1](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.33.0...structured-pades-v0.33.1) - 2026-12-04
+
+### Added
+
+- *(pkix)* add fixed-length RSA key recovery ([#406](https://github.com/structured-world/signature-primitives/pull/406))
+
 ## [0.33.0](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.32.0...structured-pades-v0.33.0) - 2026-11-29
 
 ### Added

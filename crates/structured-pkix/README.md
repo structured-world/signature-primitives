@@ -287,6 +287,19 @@ For an external provider, send the entire signature operation to that
 provider. Backend selection also determines which engine computes the
 message digest and MGF1, including in FIPS deployments.
 
+`rsa::decrypt_pkcs1v15_implicit` supplies fixed-length RSAES-PKCS1-v1_5 key
+recovery for legacy protocols. A caller-owned, wiping output buffer specifies
+the public expected length. A rejected padding or a different decoded length
+yields the deterministic substitute described by
+[CFRG RSA guidance draft-10 §7.2](https://www.ietf.org/archive/id/draft-irtf-cfrg-rsa-guidance-10.html#section-7.2),
+with no validity bit. Public input and execution errors leave the output intact.
+The shared operation charges current Work before scanning or requesting key
+material and uses bounded, zeroizing stack scratch. An `ImplicitRejectionKey`
+adapter supplies the original key components and performs one blinded,
+fault-checked private operation in the selected backend under that same Work.
+The adapter owns its resource admissions. Backend selection and approval
+remain with the caller.
+
 For deferred curve/parameter queries, use
 `ec_key.parameters_execution_in(&current_work)` and charge before scanning.
 It preserves the actual parameter producer's cumulative ceiling, including an

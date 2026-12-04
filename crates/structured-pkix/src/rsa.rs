@@ -1,10 +1,13 @@
-//! Bounded prehashed RSA signature verification for RFC 8017 §§5.2.2 and 8.
+//! Bounded RSA signature verification and fixed-length legacy key recovery.
 //!
-//! Arithmetic and SHA scratch have fixed stack storage, selected by key size.
-//! No runtime heap allocation, randomness or I/O is used. All operands are
-//! public; verification is variable time. The caller selects the scheme,
+//! Verification uses fixed stack storage, with no runtime heap allocation,
+//! randomness or I/O. Its operands are public and verification is variable
+//! time. The caller selects the scheme,
 //! establishes key restrictions (including RFC 4055), and applies key policy.
 //! <https://www.rfc-editor.org/rfc/rfc8017.html#section-8>
+//!
+//! The key-recovery entry point delegates the blinded private operation to
+//! the caller's selected backend and uses constant-time padding selection.
 
 use crate::algorithm::{digest::Algorithm, pss::profile::Profile};
 use crate::key::rsa::PublicKey;
@@ -18,6 +21,11 @@ use structured_asn1::{
 };
 
 mod encoding;
+mod implicit_rejection;
+
+pub use implicit_rejection::{
+    ImplicitRejectionError, ImplicitRejectionKey, decrypt_pkcs1v15_implicit,
+};
 
 /// Largest supported modulus size. A caller may enforce a tighter bound.
 pub const MAX_MODULUS_BITS: usize = 16_384;

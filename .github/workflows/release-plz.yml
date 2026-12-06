@@ -108,7 +108,7 @@ jobs:
       - name: PDF interoperability tools
         run: sudo apt-get update && sudo apt-get install --yes qpdf openssl
       - name: Test runner
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: cargo-nextest@0.9.146
           fallback: none

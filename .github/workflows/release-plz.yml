@@ -51,7 +51,7 @@ jobs:
         run: git switch -C main "$GITHUB_SHA"
       - run: rustup toolchain install stable --profile minimal
       - name: Prepare coordinated release PR
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
           version: 0.3.171
@@ -85,7 +85,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - name: Publish approved coordinated release
         id: release
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
           version: 0.3.171

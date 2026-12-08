@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0](https://github.com/structured-world/signature-primitives/compare/structured-dstu4145-v0.33.2...structured-dstu4145-v0.34.0) - 2026-12-08
+
+### Added
+
+- *(pkix)* [**breaking**] support absent RSA digest parameters ([#415](https://github.com/structured-world/signature-primitives/pull/415))
+
 ## [0.33.2](https://github.com/structured-world/signature-primitives/compare/structured-dstu4145-v0.33.1...structured-dstu4145-v0.33.2) - 2026-12-08
 
 ### Added

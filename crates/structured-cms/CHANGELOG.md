@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.2](https://github.com/structured-world/signature-primitives/compare/v0.33.1...v0.33.2) - 2026-12-08
+
+### Added
+
+- *(asn1)* add unsigned magnitude conversion ([#412](https://github.com/structured-world/signature-primitives/pull/412))
+
 ## [0.33.1](https://github.com/structured-world/signature-primitives/compare/v0.33.0...v0.33.1) - 2026-12-04
 
 ### Added

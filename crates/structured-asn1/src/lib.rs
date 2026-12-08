@@ -62,6 +62,7 @@ pub mod range;
 pub mod reader;
 pub mod source;
 pub mod tag;
+pub mod unsigned;
 pub mod value;
 
 pub use error::{Error, ErrorCode, Limit, Path, Result};

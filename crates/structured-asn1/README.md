@@ -150,6 +150,33 @@ through both local and current aggregate ceilings before scanning, and diagnosti
 storage remains charged until drop. Resource refusal never becomes a recovered
 value without its fault.
 
+## Unsigned integer magnitudes
+
+`unsigned` converts radix 2–16 ASCII digits and big-endian unsigned octets.
+`from_digits` accepts a digit stream, an input digit limit and an optional
+output octet limit. `to_digits` checks the input octet limit before scanning,
+including any leading zeros. Both operations take the current `Work` and
+return accounted owners. Signs, separators and wire encodings belong to the
+calling format.
+
+```rust
+use std::sync::Arc;
+use structured_asn1::{
+    memory::{Memory, MemoryAccount},
+    unsigned::{Radix, from_digits, to_digits},
+};
+
+let work = Memory::new(Arc::new(MemoryAccount::new(64, 1024)));
+let magnitude = from_digits(b"65535".iter().copied(), Radix::DECIMAL, 5, Some(2), &work)?;
+assert_eq!(&*magnitude, &[0xff, 0xff]);
+assert_eq!(to_digits(&magnitude, Radix::HEXADECIMAL, 2, &work)?.as_str(), "FFFF");
+# Ok::<(), Box<dyn core::error::Error>>(())
+```
+
+In-place word arithmetic and magnitude comparisons operate on the caller's
+slices without allocating. The caller admits these traversals and, when needed,
+prepends the returned carry.
+
 ## OIDs and retained memory
 
 OID identity uses its encoded bytes. `Oid::text(&Memory)` and

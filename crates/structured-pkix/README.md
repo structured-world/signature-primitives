@@ -275,6 +275,14 @@ and exact salt length. `rsa::Scheme::PssProfile` retains a parsed
 parameter profile and its work ceiling. Use the original SPKI and the
 existing PSS restriction checks to select an allowed key and scheme.
 
+`rsa::Scheme::Pkcs1v15AbsentParameters` is an explicit verification mode
+for legacy SHA-1 and SHA-2 signatures whose DER `DigestInfo` omits the
+digest algorithm parameters. It rejects the NULL form. For a policy that
+permits both forms, try `Pkcs1v15` first and the legacy scheme only after
+`Ok(false)`. Use `Pkcs1v15` for SHA3, whose canonical form already omits
+the parameters. See [RFC 8017 §9.2](https://www.rfc-editor.org/rfc/rfc8017.html#section-9.2)
+for the standard SHA-1 and SHA-2 encoding.
+
 Verification uses fixed stack scratch and no heap or randomness.
 The selected key width, arithmetic and encoding work are admitted
 before use. Limit the modulus and exponent to the deployment's policy

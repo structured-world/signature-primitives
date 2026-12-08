@@ -1,6 +1,13 @@
 //! Independent RFC 8017 vectors and the public admission boundaries.
 #![cfg(feature = "rsa")]
 
+use ::rsa::{
+    PrivateKey,
+    pkcs8::{DecodePrivateKey, EncodePublicKey},
+    traits::PublicKeyParts,
+};
+use crypto_bigint::BoxedUint;
+use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
 use sha2::Digest;
 use std::sync::Arc;
 use structured_asn1::{
@@ -62,6 +69,164 @@ fn read<'a>(parser: &'a Parser, der: &'a [u8], work: &Memory) -> key::rsa::Publi
     let element = reader.next_element().unwrap().unwrap();
     let info = PublicKeyInfo::read_element(&reader, &element, "subjectPublicKeyInfo").unwrap();
     key::rsa::read(info, work).unwrap()
+}
+
+fn sign_digest_info(signer: &PrivateKey, info: &[u8]) -> Box<[u8]> {
+    let mut encoded = vec![0xff; signer.size()];
+    let offset = encoded.len() - info.len();
+    encoded[..2].copy_from_slice(&[0, 1]);
+    encoded[offset - 1] = 0;
+    encoded[offset..].copy_from_slice(info);
+    let input = BoxedUint::from_be_slice(&encoded, signer.n_bits_precision()).unwrap();
+    let mut rng = ChaCha20Rng::from_seed([0x33; 32]);
+    ::rsa::hazmat::rsa_decrypt_and_check(signer, Some(&mut rng), &input)
+        .unwrap()
+        .to_be_bytes()
+}
+
+#[test]
+fn pkcs1_absent_digest_parameters_select_exact_der() {
+    // Both verification entry points use the selected SHA-1/SHA-2 parameter form.
+    let signer = PrivateKey::from_pkcs8_pem(include_str!("rsa/guidance-2048.pem")).unwrap();
+    let der = signer.to_public_key().to_public_key_der().unwrap();
+    let source = parser();
+    let key = read(&source, der.as_bytes(), &memory(1024, 1_000_000));
+    let modulus = key.modulus().as_bytes();
+    let exponent = key.exponent().as_bytes();
+    let work = memory(0, 16_000_000);
+    for (algorithm, prefix, width) in [
+        (Algorithm::Sha1, "301f300706052b0e03021a0414", 20),
+        (Algorithm::Sha224, "302b300b0609608648016503040204041c", 28),
+        (Algorithm::Sha256, "302f300b06096086480165030402010420", 32),
+        (Algorithm::Sha384, "303f300b06096086480165030402020430", 48),
+        (Algorithm::Sha512, "304f300b06096086480165030402030440", 64),
+        (
+            Algorithm::Sha512_224,
+            "302b300b0609608648016503040205041c",
+            28,
+        ),
+        (
+            Algorithm::Sha512_256,
+            "302f300b06096086480165030402060420",
+            32,
+        ),
+    ] {
+        let strict = Scheme::Pkcs1v15(algorithm);
+        let absent = Scheme::Pkcs1v15AbsentParameters(algorithm);
+        let digest = [0x6a; 64];
+        let digest = &digest[..width];
+        let wrong = [0x6b; 64];
+        let mut info = hex(prefix);
+        let digest_tag = info.len() - 2;
+        info.extend_from_slice(digest);
+        let omitted = sign_digest_info(&signer, &info);
+        assert_eq!(
+            rsa::verify_prehash(key, absent, digest, &omitted, &work),
+            Ok(true),
+            "{algorithm:?}"
+        );
+        assert_eq!(
+            rsa::verify_components(modulus, exponent, absent, digest, &omitted, &work),
+            Ok(true)
+        );
+        assert_eq!(
+            rsa::verify_prehash(key, strict, digest, &omitted, &work),
+            Ok(false)
+        );
+        assert_eq!(
+            rsa::verify_prehash(key, absent, &wrong[..width], &omitted, &work),
+            Ok(false)
+        );
+
+        let mut with_null = info.clone();
+        with_null[1] += 2;
+        with_null[3] += 2;
+        with_null.splice(digest_tag..digest_tag, [5, 0]);
+        let null = sign_digest_info(&signer, &with_null);
+        assert_eq!(
+            rsa::verify_prehash(key, strict, digest, &null, &work),
+            Ok(true)
+        );
+        assert_eq!(
+            rsa::verify_prehash(key, absent, digest, &null, &work),
+            Ok(false)
+        );
+        assert_eq!(
+            rsa::verify_prehash(key, strict, &wrong[..width], &null, &work),
+            Ok(false)
+        );
+    }
+    assert_eq!(work.used(), 0);
+}
+
+#[test]
+fn pkcs1_absent_parameters_keeps_encoding_and_resource_boundaries() {
+    // A mathematically recovered but malformed DigestInfo is a mismatch.
+    // Exhausted current or producing Work must remain a resource refusal.
+    let signer = PrivateKey::from_pkcs8_pem(include_str!("rsa/guidance-2048.pem")).unwrap();
+    let der = signer.to_public_key().to_public_key_der().unwrap();
+    let source = parser();
+    let key = read(&source, der.as_bytes(), &memory(1024, 1_000_000));
+    let work = memory(0, 16_000_000);
+    let digest = [0x6a; 32];
+    let absent = Scheme::Pkcs1v15AbsentParameters(Algorithm::Sha256);
+    let mut info = hex("302f300b06096086480165030402010420");
+    info.extend_from_slice(&digest);
+    let mut other_oid = info.clone();
+    other_oid[14] = 6;
+    let mut non_der = info.clone();
+    non_der.insert(1, 0x81);
+    let mut trailing = info.clone();
+    trailing.push(0);
+    for malformed in [
+        other_oid.as_slice(),
+        &non_der,
+        &trailing,
+        &info[..info.len() - 1],
+    ] {
+        let signature = sign_digest_info(&signer, malformed);
+        assert_eq!(
+            rsa::verify_prehash(key, absent, &digest, &signature, &work),
+            Ok(false)
+        );
+    }
+
+    let sha3 = sign_digest_info(
+        &signer,
+        &[hex("302f300b06096086480165030402080420"), digest.to_vec()].concat(),
+    );
+    assert_eq!(
+        rsa::verify_prehash(
+            key,
+            Scheme::Pkcs1v15(Algorithm::Sha3_256),
+            &digest,
+            &sha3,
+            &work
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        rsa::verify_prehash(
+            key,
+            Scheme::Pkcs1v15AbsentParameters(Algorithm::Sha3_256),
+            &digest,
+            &sha3,
+            &work
+        ),
+        Err(Error::UnsupportedDigest(Algorithm::Sha3_256))
+    );
+    let valid = sign_digest_info(&signer, &info);
+    let denied = Err(Error::Resource(MemoryError::WorkExceeded));
+    assert_eq!(
+        rsa::verify_prehash(key, absent, &digest, &valid, &memory(0, 1000)),
+        denied
+    );
+    let origin = source.execution_in(&work);
+    origin.charge_work(origin.work_remaining() as u64).unwrap();
+    assert_eq!(
+        rsa::verify_prehash(key, absent, &digest, &valid, &work),
+        denied
+    );
 }
 
 #[test]

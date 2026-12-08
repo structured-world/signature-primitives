@@ -1,4 +1,4 @@
-//! The strict message encodings in RFC 8017 §9.
+//! RSA message encodings with exact byte comparison for PKCS#1 v1.5.
 
 use super::{Algorithm, Error, Scheme};
 use sha2::Digest;
@@ -39,7 +39,7 @@ pub(super) struct Encoding {
 
 #[derive(Clone, Copy)]
 enum Form {
-    Pkcs1v15,
+    Pkcs1v15(&'static [u8]),
     Pss {
         digest: Hash,
         mask: Hash,
@@ -55,57 +55,98 @@ impl Encoding {
         modulus_bits: usize,
         prehash: &[u8],
     ) -> Result<Option<Self>, Error> {
-        let (hash, mgf) = match scheme {
-            Scheme::Pkcs1v15(hash) => (hash, None),
+        let (hash, mgf_hash, salt) = match scheme {
+            Scheme::Pkcs1v15(hash) => return Self::new_pkcs1(hash, modulus_bits, prehash, false),
+            Scheme::Pkcs1v15AbsentParameters(hash) => {
+                return Self::new_pkcs1(hash, modulus_bits, prehash, true);
+            }
             Scheme::Pss {
                 hash,
                 mgf_hash,
                 salt_len,
-            } => (hash, Some((mgf_hash, Some(salt_len)))),
+            } => (hash, mgf_hash, Some(salt_len)),
             Scheme::PssProfile(profile) => (
                 profile.hash(),
-                Some((
-                    profile.mask_hash(),
-                    profile
-                        .salt()
-                        .as_u64()
-                        .and_then(|salt| usize::try_from(salt).ok()),
-                )),
+                profile.mask_hash(),
+                profile
+                    .salt()
+                    .as_u64()
+                    .and_then(|salt| usize::try_from(salt).ok()),
             ),
         };
         let digest = backend(hash)?;
         if prehash.len() != hash.width() {
             return Err(Error::DigestLength);
         }
-        let form = if let Some((mgf_hash, salt)) = mgf {
-            let mask = backend(mgf_hash)?;
-            let em_bits = modulus_bits - 1;
-            let Some(salt) = salt else { return Ok(None) };
-            let Some(capacity) = em_bits.div_ceil(8).checked_sub(hash.width() + 2) else {
-                return Ok(None);
-            };
-            if salt > capacity {
-                return Ok(None);
-            }
-            Form::Pss {
+        let mask = backend(mgf_hash)?;
+        let em_bits = modulus_bits - 1;
+        let Some(salt) = salt else { return Ok(None) };
+        let Some(capacity) = em_bits.div_ceil(8).checked_sub(hash.width() + 2) else {
+            return Ok(None);
+        };
+        if salt > capacity {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            hash,
+            form: Form::Pss {
                 digest,
                 mask,
                 mask_width: mgf_hash.width(),
                 em_bits,
                 salt,
+            },
+        }))
+    }
+
+    fn new_pkcs1(
+        hash: Algorithm,
+        modulus_bits: usize,
+        prehash: &[u8],
+        omit_parameters: bool,
+    ) -> Result<Option<Self>, Error> {
+        let parameters = match hash {
+            Algorithm::Sha1
+            | Algorithm::Sha224
+            | Algorithm::Sha256
+            | Algorithm::Sha384
+            | Algorithm::Sha512
+            | Algorithm::Sha512_224
+            | Algorithm::Sha512_256 => {
+                // RFC 8017 Appendix B.1 requires NULL in EMSA-PKCS1-v1_5.
+                // Only the explicit legacy scheme omits it.
+                // https://www.rfc-editor.org/rfc/rfc8017.html#appendix-B.1
+                if omit_parameters { &[][..] } else { &[0x05, 0] }
             }
-        } else {
-            if modulus_bits.div_ceil(8) < prefix_length(hash) + hash.width() + 11 {
-                return Ok(None);
+            // RFC 9688 §§2 and 3.1 require absent SHA3 digest parameters.
+            // https://www.rfc-editor.org/rfc/rfc9688.html#section-2
+            Algorithm::Sha3_224
+            | Algorithm::Sha3_256
+            | Algorithm::Sha3_384
+            | Algorithm::Sha3_512
+                if !omit_parameters =>
+            {
+                &[]
             }
-            Form::Pkcs1v15
+            _ => return Err(Error::UnsupportedDigest(hash)),
         };
-        Ok(Some(Self { hash, form }))
+        if prehash.len() != hash.width() {
+            return Err(Error::DigestLength);
+        }
+        if modulus_bits.div_ceil(8)
+            < digest_info_length(hash.identifier().as_bytes(), parameters, prehash) + 11
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            hash,
+            form: Form::Pkcs1v15(parameters),
+        }))
     }
 
     pub(super) fn work(self) -> u64 {
         match self.form {
-            Form::Pkcs1v15 => 0,
+            Form::Pkcs1v15(_) => 0,
             Form::Pss {
                 mask_width,
                 em_bits,
@@ -124,7 +165,12 @@ impl Encoding {
 
     pub(super) fn matches(self, encoded: &mut [u8], prehash: &[u8]) -> bool {
         match self.form {
-            Form::Pkcs1v15 => pkcs1(encoded, self.hash, prehash),
+            Form::Pkcs1v15(parameters) => pkcs1(
+                encoded,
+                self.hash.identifier().as_bytes(),
+                parameters,
+                prehash,
+            ),
             Form::Pss {
                 digest,
                 mask,
@@ -136,28 +182,13 @@ impl Encoding {
     }
 }
 
-// RFC 8017 §9.2 specifies DER DigestInfo and NULL for SHA-1/SHA-2. RFC 9688
-// §§2 and 3.1 require absent parameters for the SHA3 *digest* identifiers.
-// https://www.rfc-editor.org/rfc/rfc9688.html#section-2
-const fn parameters(hash: Algorithm) -> &'static [u8] {
-    match hash {
-        Algorithm::Sha3_224 | Algorithm::Sha3_256 | Algorithm::Sha3_384 | Algorithm::Sha3_512 => {
-            &[]
-        }
-        _ => &[0x05, 0],
-    }
+fn digest_info_length(oid: &[u8], params: &[u8], prehash: &[u8]) -> usize {
+    8 + oid.len() + params.len() + prehash.len()
 }
 
-fn prefix_length(hash: Algorithm) -> usize {
-    8 + hash.identifier().as_bytes().len() + parameters(hash).len()
-}
-
-fn pkcs1(encoded: &[u8], hash: Algorithm, prehash: &[u8]) -> bool {
-    let oid = hash.identifier();
-    let oid = oid.as_bytes();
-    let params = parameters(hash);
+fn pkcs1(encoded: &[u8], oid: &[u8], params: &[u8], prehash: &[u8]) -> bool {
     let body = oid.len() + params.len() + 2;
-    let digest_info_len = prefix_length(hash) + prehash.len();
+    let digest_info_len = digest_info_length(oid, params, prehash);
     let (padding, info) = encoded.split_at(encoded.len() - digest_info_len);
     let [0, 1, pad @ .., 0] = padding else {
         return false;

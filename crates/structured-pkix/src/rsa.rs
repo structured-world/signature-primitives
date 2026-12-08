@@ -35,6 +35,11 @@ pub const MAX_MODULUS_BITS: usize = 16_384;
 pub enum Scheme<'a> {
     /// Strict DER `DigestInfo` with the selected digest.
     Pkcs1v15(Algorithm),
+    /// Legacy SHA-1/SHA-2 compatibility with an exact DER `DigestInfo` whose
+    /// digest parameters are absent. A `DigestInfo` containing NULL fails.
+    /// SHA3 already uses absent parameters with [`Self::Pkcs1v15`].
+    /// <https://www.rfc-editor.org/rfc/rfc8017.html#section-9.2>
+    Pkcs1v15AbsentParameters(Algorithm),
     /// Explicit effective PSS parameters, for example from an XML method.
     Pss {
         /// Digest of the signed message and the PSS encoding.

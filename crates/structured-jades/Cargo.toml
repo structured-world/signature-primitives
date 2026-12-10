@@ -13,15 +13,15 @@ std = ["structured-asn1/std", "structured-cms/std", "structured-ltv/std", "struc
 alloc = ["structured-asn1/alloc", "structured-cms/alloc", "structured-ltv/alloc", "structured-pkix/alloc"]
 
 [dependencies]
-structured-asn1 = { version = "0.34.0", path = "../structured-asn1", default-features = false }
-structured-base64 = { version = "0.34.0", path = "../structured-base64", default-features = false }
-structured-cms = { version = "0.34.0", path = "../structured-cms", default-features = false }
-structured-ltv = { version = "0.34.0", path = "../structured-ltv", default-features = false }
-structured-pkix = { version = "0.34.0", path = "../structured-pkix", default-features = false }
+structured-asn1 = { version = "0.34.1", path = "../structured-asn1", default-features = false }
+structured-base64 = { version = "0.34.1", path = "../structured-base64", default-features = false }
+structured-cms = { version = "0.34.1", path = "../structured-cms", default-features = false }
+structured-ltv = { version = "0.34.1", path = "../structured-ltv", default-features = false }
+structured-pkix = { version = "0.34.1", path = "../structured-pkix", default-features = false }
 
 [dev-dependencies]
 sha2 = { version = "0.11", default-features = false }
-structured-pkix = { version = "0.34.0", path = "../structured-pkix", default-features = false, features = ["rsa"] }
+structured-pkix = { version = "0.34.1", path = "../structured-pkix", default-features = false, features = ["rsa"] }
 
 [lints]
 workspace = true

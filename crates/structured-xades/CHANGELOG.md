@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.1](https://github.com/structured-world/signature-primitives/compare/structured-xades-v0.34.0...structured-xades-v0.34.1) - 2026-12-10
+
+### Added
+
+- *(jades)* add baseline signing and validation ([#417](https://github.com/structured-world/signature-primitives/pull/417))
+
 ## [0.34.0](https://github.com/structured-world/signature-primitives/compare/structured-xades-v0.33.2...structured-xades-v0.34.0) - 2026-12-08
 
 ### Added

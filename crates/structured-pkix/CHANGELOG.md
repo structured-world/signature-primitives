@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.2](https://github.com/structured-world/signature-primitives/compare/structured-pkix-v0.34.1...structured-pkix-v0.34.2) - 2026-12-10
+
+### Fixed
+
+- *(deps)* refresh workspace dependencies ([#419](https://github.com/structured-world/signature-primitives/pull/419))
+
 ## [0.34.1](https://github.com/structured-world/signature-primitives/compare/structured-pkix-v0.34.0...structured-pkix-v0.34.1) - 2026-12-10
 
 ### Added

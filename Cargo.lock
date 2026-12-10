@@ -1130,6 +1130,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "structured-jades"
+version = "0.34.0"
+dependencies = [
+ "sha2",
+ "structured-asn1",
+ "structured-base64",
+ "structured-cms",
+ "structured-ltv",
+ "structured-pkix",
+]
+
+[[package]]
 name = "structured-ltv"
 version = "0.34.0"
 dependencies = [

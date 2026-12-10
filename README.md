@@ -1,6 +1,6 @@
 # Signature primitives
 
-**Rust libraries for validating digital signatures: ASN.1, X.509 certificates, CMS, RFC 3161 timestamps, long-term validation, XAdES, CAdES, PAdES and ASiC.**
+**Rust libraries for validating digital signatures: ASN.1, X.509 certificates, CMS, RFC 3161 timestamps, long-term validation, XAdES, CAdES, PAdES, JAdES and ASiC.**
 
 [![CI and release](https://github.com/structured-world/signature-primitives/actions/workflows/release-plz.yml/badge.svg?branch=main)](https://github.com/structured-world/signature-primitives/actions/workflows/release-plz.yml)
 [![Rust 1.92+](https://img.shields.io/badge/Rust-1.92%2B-93450a?logo=rust)](https://github.com/structured-world/signature-primitives/blob/main/Cargo.toml)
@@ -31,6 +31,7 @@ the long-term validation core.
 | [**structured-asic**](crates/structured-asic/README.md) | Bounded physical-format probes, original-range ZIP/ZIP64 ASiC containers, producing XML/member binding, CAdES/XAdES and time-assertion composition | [![version](https://img.shields.io/crates/v/structured-asic)](https://crates.io/crates/structured-asic) | [![docs.rs](https://img.shields.io/docsrs/structured-asic)](https://docs.rs/structured-asic) |
 | [**structured-dstu4145**](crates/structured-dstu4145/README.md) | Fixed-storage DSTU 4145 verification, explicit-DKE GOST 34.311 and streaming Kupyna | [![version](https://img.shields.io/crates/v/structured-dstu4145)](https://crates.io/crates/structured-dstu4145) | [![docs.rs](https://img.shields.io/docsrs/structured-dstu4145)](https://docs.rs/structured-dstu4145) |
 | [**structured-base64**](crates/structured-base64/README.md) | Resumable Base64 in caller-provided buffers, using only `core` | [![version](https://img.shields.io/crates/v/structured-base64)](https://crates.io/crates/structured-base64) | [![docs.rs](https://img.shields.io/docsrs/structured-base64)](https://docs.rs/structured-base64) |
+| [**structured-jades**](crates/structured-jades/README.md) | Original JWS signing input, detached data binding, JAdES baseline validation and archive renewal | [![version](https://img.shields.io/crates/v/structured-jades)](https://crates.io/crates/structured-jades) | [![docs.rs](https://img.shields.io/docsrs/structured-jades)](https://docs.rs/structured-jades) |
 
 The signature-format crates share these layers:
 
@@ -158,6 +159,7 @@ in each crate's README and API documentation.
 | [Evidence records](https://docs.rs/structured-cms/latest/structured_cms/evidence/) | RFC 4998 reduced hash trees, proof of existence, timestamp/hash-tree renewal, original object and validation-material binding, and CAdES evidence-record composition |
 | [XAdES](crates/structured-xades/README.md) | B-B/B-T/B-LT/B-LTA composition over caller-owned XML, countersignatures and nested timestamps, authenticated references, credential/status/material checks and original archive input selection |
 | [PDF and PAdES](crates/structured-pades/README.md) | Asynchronous range-based PDF reading, classic/stream/hybrid xrefs, object streams, structural filters, incremental revisions, exact ByteRange/Contents, revision-bound DSS/VRI, document timestamps, baseline composition and normative DocMDP/FieldMDP permission facts |
+| [JAdES](crates/structured-jades/README.md) | Compact and JSON JWS, attached and referenced detached data, exact B-B signing input, B-T/B-LT/B-LTA evidence and append-only archive renewal |
 | [ASiC](crates/structured-asic/README.md) | ASiC-S/E, ZIP/ZIP64, bounded stored/DEFLATE member decoding with CRC, complete member/manifest census, producing XML/member identity, CAdES/XAdES/timestamp/ERS binding, archive predecessor graphs and ODF/OCF package facts |
 | [Ukrainian cryptography](crates/structured-dstu4145/README.md) | Verification-only DSTU 4145, polynomial/optimal-normal-basis domains, compressed public-key validation, raw/prehashed verification, explicit-DKE streaming GOST 34.311 and streaming Kupyna 256/384/512 or explicit output widths |
 | [Base64](crates/structured-base64/README.md) | Core-only caller-buffer streaming, checked compatibility capacities, strict JWS base64url and padded JOSE x5c encodings, with optional fallible allocating helpers |

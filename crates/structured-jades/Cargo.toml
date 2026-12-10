@@ -1,0 +1,27 @@
+[package]
+name = "structured-jades"
+description = "JAdES baseline signatures with original-byte binding and explicit resource accounting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+std = ["structured-asn1/std", "structured-cms/std", "structured-ltv/std", "structured-pkix/std"]
+alloc = ["structured-asn1/alloc", "structured-cms/alloc", "structured-ltv/alloc", "structured-pkix/alloc"]
+
+[dependencies]
+structured-asn1 = { version = "0.34.0", path = "../structured-asn1", default-features = false }
+structured-base64 = { version = "0.34.0", path = "../structured-base64", default-features = false }
+structured-cms = { version = "0.34.0", path = "../structured-cms", default-features = false }
+structured-ltv = { version = "0.34.0", path = "../structured-ltv", default-features = false }
+structured-pkix = { version = "0.34.0", path = "../structured-pkix", default-features = false }
+
+[dev-dependencies]
+sha2 = { version = "0.11", default-features = false }
+structured-pkix = { version = "0.34.0", path = "../structured-pkix", default-features = false, features = ["rsa"] }
+
+[lints]
+workspace = true

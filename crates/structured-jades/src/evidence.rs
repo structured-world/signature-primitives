@@ -113,8 +113,8 @@ pub trait Services {
     ) -> Result<Timestamp, Self::Error>;
 
     /// Check the relevant path(s) using original carried material and known
-    /// participant tokens. For archive checks only items preceding that
-    /// archive stamp are supplied here.
+    /// participant tokens. Prefix checks receive the items preceding the
+    /// archive stamp. Final completeness also includes the new or last stamp.
     fn material<W: Work>(
         &self,
         signer: &[u8],

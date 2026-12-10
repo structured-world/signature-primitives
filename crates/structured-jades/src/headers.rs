@@ -5,9 +5,10 @@ use crate::{
 };
 use structured_asn1::memory::Work;
 
-const CRITICAL: &[&str] = &[
-    "b64", "sigD", "sigT", "iat", "x5t#o", "sigX5ts", "srCms", "sigPl", "srAts", "adoTst", "sigPId",
-];
+// RFC 7515 §4.1.11 requires every critical parameter to be understood and
+// processed. Only include properties handled by both creation and verification.
+// https://www.rfc-editor.org/rfc/rfc7515.html#section-4.1.11
+const CRITICAL: &[&str] = &["b64", "sigD", "sigT", "iat", "x5t#o", "sigX5ts"];
 
 pub(crate) struct Header<'d, 'a> {
     pub(crate) root: Value<'d, 'a>,

@@ -8,8 +8,8 @@ use structured_asn1::{
 use structured_base64::STANDARD;
 
 use super::{
-    CheckError, CheckResult, Completeness, Level, MaterialKind, Purpose, Services, TimestampFact,
-    archive, material, properties, report,
+    CheckError, CheckResult, Completeness, Level, MaterialKind, Purpose, Services, archive,
+    material, properties, report,
 };
 
 /// Representation of unsigned values, fixed once the first is written.
@@ -123,33 +123,18 @@ fn prepare<C, A, S: Augmenter, W: Work>(
         let first = [checked.signature];
         let input = Input::ranges(&first, &[], false, &[]);
         let issued = issue(Purpose::Signature, &input, None, services, work)?;
-        let request_ordinal = Some(entries.len());
-        facts
-            .catalogue
-            .try_push(material::token(request_ordinal, 0, issued.der))?;
-        let timestamp = issued.checked;
-        let property = issued.json;
-        stage(property, request.incorporation, &mut staged, work)?;
-        facts.timestamps.try_push(TimestampFact {
-            property: Some(entries.len()),
-            token: 0,
-            purpose: Purpose::Signature,
-            result: Ok(timestamp),
-        })?;
+        facts.record_timestamp(
+            Purpose::Signature,
+            Some(entries.len()),
+            0,
+            issued.checked,
+            issued.der,
+        )?;
+        stage(issued.json, request.incorporation, &mut staged, work)?;
     }
     if request.target >= Level::Lt {
         append_material(request, entries.len(), &mut facts, &mut staged, work)?;
-        let status = services
-            .material(
-                checked.certificate,
-                &facts.catalogue,
-                &facts.timestamps,
-                work,
-            )
-            .map_err(CheckError::Service)?;
-        if status.completeness != Completeness::Complete {
-            return Err(Error::Missing("validation material").into());
-        }
+        require_material(checked.certificate, &facts, services, work)?;
     }
     if request.target == Level::Lta {
         let canonical = match request.incorporation {
@@ -163,9 +148,35 @@ fn prepare<C, A, S: Augmenter, W: Work>(
                 issue(Purpose::Archive, input, canonical, services, work)
             })?
         };
+        // ETSI TS 119 182-1 §6.3(j), (m): the prefix covers previous actors,
+        // and the finished signature must also carry validation data for this TSA.
+        let ordinal = entries.len() + staged.len();
+        facts.record_timestamp(
+            Purpose::Archive,
+            Some(ordinal),
+            0,
+            issued.checked,
+            issued.der,
+        )?;
+        require_material(checked.certificate, &facts, services, work)?;
         stage(issued.json, request.incorporation, &mut staged, work)?;
     }
     Ok(staged)
+}
+
+fn require_material<C, A, S: Services, W: Work>(
+    signer: &[u8],
+    facts: &report::Facts<W>,
+    services: &S,
+    work: &W,
+) -> CheckResult<(), C, A, S::Error> {
+    let status = services
+        .material(signer, &facts.catalogue, &facts.timestamps, work)
+        .map_err(CheckError::Service)?;
+    if status.completeness != Completeness::Complete {
+        return Err(Error::Missing("validation material").into());
+    }
+    Ok(())
 }
 
 fn stage<W: Work>(
@@ -218,9 +229,7 @@ fn issue<C, A, S: Augmenter, W: Work>(
     write_binary(der, &mut output, work)?;
     output.try_extend_from_slice(b"}]}}")?;
     let mut retained = work.vector();
-    if purpose == Purpose::Signature {
-        retained.try_extend_from_slice(der)?;
-    }
+    retained.try_extend_from_slice(der)?;
     Ok(Issued {
         json: output,
         checked,

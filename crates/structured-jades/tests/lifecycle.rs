@@ -24,6 +24,51 @@ fn fixture() -> (String, Vec<u8>) {
 }
 
 #[test]
+fn unprocessed_critical_properties_fail_creation_and_verification() {
+    let (binding, der) = fixture();
+    let work = memory();
+    let crypto = Hashes::default();
+    let detached = Detached {
+        bytes: None,
+        resolver: &Unavailable,
+        http: None,
+    };
+    for property in ["sigPId", "srAts", "srCms", "sigPl", "adoTst"] {
+        let header = format!(
+            r#"{{"alg":"RS256","iat":1755000000,{binding},"crit":["{property}"],"{property}":false}}"#
+        );
+        let protected = base64(URL_SAFE_NO_PAD, header.as_bytes());
+        let compact = format!("{protected}.eA.AA");
+        let document = Document::read(&compact, Payload::Attached, &work).unwrap();
+        assert!(matches!(
+            document
+                .signature(0)
+                .unwrap()
+                .verify(None, &detached, &crypto),
+            Err(Failure::Format(Error::Unsupported("crit")))
+        ));
+        assert!(matches!(
+            create(
+                Form::Compact,
+                Content::Attached(b"x"),
+                &[Create {
+                    protected_json: &header,
+                    certificate: &der,
+                    detached: Detached {
+                        bytes: None,
+                        resolver: &Unavailable,
+                        http: None,
+                    },
+                }],
+                &crypto,
+                &work,
+            ),
+            Err(Failure::Format(Error::Unsupported("crit")))
+        ));
+    }
+}
+
+#[test]
 fn original_header_and_payload_survive_compact_flattened_and_general() {
     let (binding, der) = fixture();
     let first = format!(r#"{{ "iat":1755000000, "alg":"RS256",{binding} }}"#);

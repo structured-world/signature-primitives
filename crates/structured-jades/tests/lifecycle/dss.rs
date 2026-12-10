@@ -11,9 +11,9 @@ use structured_cms::timestamp::ImprintAgreement;
 use structured_jades::{
     Content, Create, Detached, Document, Form, Input, Payload, create,
     evidence::{
-        Augment, Augmenter, Completeness, Incorporation, Level, Material, MaterialInput,
-        MaterialKind, MaterialStatus, Purpose, Report, Services, Timestamp, TimestampFact,
-        TimestampInput, Trust, augment,
+        Augment, Augmenter, CheckError, Completeness, Incorporation, Level, Material,
+        MaterialInput, MaterialKind, MaterialStatus, Purpose, Report, Services, Timestamp,
+        TimestampFact, TimestampInput, Trust, augment,
     },
 };
 
@@ -26,6 +26,7 @@ struct Oracle {
     date: Cell<i64>,
     crypto: Hashes,
     trust: bool,
+    archive_material: bool,
 }
 
 fn run(command: &mut Command) -> Output {
@@ -48,6 +49,7 @@ impl Oracle {
             dir,
             date: Cell::new(TIME + 60),
             trust: true,
+            archive_material: true,
         }
     }
 
@@ -235,9 +237,10 @@ impl Services for Oracle {
         let complete = have_root
             && have_crl
             && !participants.is_empty()
-            && participants
-                .iter()
-                .all(|fact| fact.result.is_ok_and(|token| token.integrity));
+            && participants.iter().all(|fact| {
+                fact.result.is_ok_and(|token| token.integrity)
+                    && (fact.purpose != Purpose::Archive || self.archive_material)
+            });
         let leaf = self.dir.join("verify-leaf.der");
         fs::write(&leaf, signer).unwrap();
         let path_valid = Command::new("openssl")
@@ -360,6 +363,41 @@ fn rust_extend(
     fs::write(destination, &*output).unwrap();
 }
 
+fn requires_new_archive_material(oracle: &mut Oracle, source: &Path) {
+    let original = fs::read_to_string(source).unwrap();
+    let document = Document::read(&original, Payload::Attached, &memory()).unwrap();
+    let request = Augment {
+        signature: 0,
+        target: Level::Lta,
+        incorporation: Incorporation::Base64url,
+        material: &[],
+    };
+    let empty = Objects(&[]);
+    let detached = Detached {
+        bytes: None,
+        resolver: &empty,
+        http: None,
+    };
+    let crypto = Hashes {
+        rsa_signer: Some(oracle.dir.join("leaf.key")),
+    };
+    // The existing signer and signature timestamp have complete material.
+    // The same service refuses completeness only when the new TSA participates.
+    oracle.archive_material = false;
+    let result = augment(&document, &request, None, &detached, &crypto, oracle);
+    assert!(
+        matches!(
+            &result,
+            Err(CheckError::Format(structured_jades::Error::Missing(
+                "validation material"
+            )))
+        ),
+        "unexpected augmentation status: {:?}",
+        result.as_ref().map(|bytes| bytes.len())
+    );
+    oracle.archive_material = true;
+}
+
 #[test]
 #[ignore = "requires the pinned, offline EU DSS 6.5.1 oracle"]
 fn dss_round_trip_qualification() {
@@ -411,6 +449,7 @@ fn embedded_lifecycle(oracle: &mut Oracle, data: &Path) {
     let dss_lt = oracle.dir.join("dss-lt.json");
     oracle.upgrade(&rust_t, &dss_lt, "LT", None);
     oracle.report(&dss_lt, Payload::Attached, &attached, Level::Lt, 1);
+    requires_new_archive_material(oracle, &dss_lt);
     let rust_lta = oracle.dir.join("rust-lta.json");
     rust_extend(
         oracle,

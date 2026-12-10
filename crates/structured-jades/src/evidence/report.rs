@@ -58,6 +58,27 @@ pub(super) struct Facts<W: Work> {
     pub archives_ready: bool,
 }
 
+impl<W: Work> Facts<W> {
+    pub(super) fn record_timestamp(
+        &mut self,
+        purpose: Purpose,
+        property: Option<usize>,
+        token: usize,
+        timestamp: Timestamp,
+        der: OwnedVec<u8, W>,
+    ) -> Result<(), Error> {
+        self.catalogue
+            .try_push(material::token(property, token, der))?;
+        self.timestamps.try_push(TimestampFact {
+            property,
+            token,
+            purpose,
+            result: Ok(timestamp),
+        })?;
+        Ok(())
+    }
+}
+
 impl<W: Work> Signature<'_, '_, W> {
     /// Check integrity, timestamp inputs and long-term evidence for this
     /// signature. The supplied signer and detached data have the same meaning
@@ -267,25 +288,22 @@ fn scan<C, A, S: Services, W: Work>(
 ) -> Result<bool, CheckError<C, A, S::Error>> {
     let mut valid = false;
     for (token, value) in archive::tokens(value, purpose, work)?.enumerate() {
-        let result = match archive::check(value, purpose, input, services, work) {
+        match archive::check(value, purpose, input, services, work) {
             Ok((fact, der)) => {
-                facts
-                    .catalogue
-                    .try_push(material::token(property, token, der))?;
-                Ok(fact)
+                facts.record_timestamp(purpose, property, token, fact, der)?;
+                valid |=
+                    fact.integrity && (purpose != Purpose::Signature || fact.in_signer_validity);
             }
-            Err(CheckError::Format(cause)) if !cause.is_resource() => Err(cause),
+            Err(CheckError::Format(cause)) if !cause.is_resource() => {
+                facts.timestamps.try_push(TimestampFact {
+                    property,
+                    token,
+                    purpose,
+                    result: Err(cause),
+                })?;
+            }
             Err(cause) => return Err(cause),
-        };
-        valid |= result.is_ok_and(|fact| {
-            fact.integrity && (purpose != Purpose::Signature || fact.in_signer_validity)
-        });
-        facts.timestamps.try_push(TimestampFact {
-            property,
-            token,
-            purpose,
-            result,
-        })?;
+        }
     }
     Ok(valid)
 }

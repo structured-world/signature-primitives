@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.3](https://github.com/structured-world/signature-primitives/compare/structured-xades-v0.34.2...structured-xades-v0.34.3) - 2026-12-12
+
+### Added
+
+- *(cms)* import RSA and DSA key components ([#422](https://github.com/structured-world/signature-primitives/pull/422))
+
 ## [0.34.2](https://github.com/structured-world/signature-primitives/compare/structured-xades-v0.34.1...structured-xades-v0.34.2) - 2026-12-10
 
 ### Fixed

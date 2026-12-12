@@ -4,11 +4,13 @@
 //! checks padding only. For a recognized encrypted envelope, treat a subsequent
 //! key parse failure as a protected-container failure and do not retry as plaintext.
 
+mod components;
 mod envelope;
 mod key;
 
+pub use components::{private_component, rsa_from_exponents};
 pub use envelope::{Envelope, KdfCost};
-pub use key::{Key, KeyFamily};
+pub use key::{DsaComponents, Key, KeyFamily};
 
 use structured_asn1::memory::{MemoryError, Work};
 
@@ -28,6 +30,12 @@ pub enum Error {
     /// A DSA component exceeds the configured or fixed-storage limit.
     #[error("DSA component exceeds its size limit")]
     ComponentLimit,
+    /// RSA components exceed the applicable modulus or exponent limit.
+    #[error("RSA component exceeds its size limit")]
+    RsaSize,
+    /// A bounded factor search did not establish the factors of the RSA modulus.
+    #[error("RSA factor recovery exhausted its attempts")]
+    RecoveryExhausted,
     /// The output slice cannot hold the planned DER.
     #[error("output requires {required} bytes")]
     OutputTooShort {

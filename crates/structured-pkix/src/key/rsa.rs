@@ -14,6 +14,9 @@ use structured_asn1::{Element, ScopedReader, Tag, universal};
 
 const FIELD: &str = "subjectPublicKey.rsa";
 
+/// Largest modulus supported by the shared RSA arithmetic.
+pub const MAX_MODULUS_BITS: usize = 16_384;
+
 /// A positive integer as its big-endian magnitude, without the sign octet.
 #[derive(Debug, Clone, Copy)]
 pub struct Magnitude<'a> {

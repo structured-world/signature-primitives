@@ -16,6 +16,9 @@ mod dh;
 #[cfg(feature = "password-protection")]
 pub mod password;
 mod process;
+
+#[cfg(feature = "openssl")]
+pub(crate) use process::Wiping;
 pub mod protection;
 pub use process::{
     Backend, Cause, Decision, Failure, Fragments, Origin, Plaintext, Source, legacy_password,

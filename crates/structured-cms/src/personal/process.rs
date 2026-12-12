@@ -21,7 +21,7 @@ impl Plaintext {
         execution
             .charge_work(bytes.len() as u64)
             .map_err(|e| Error::resource(e, FIELD, query.offset()))?;
-        let mut output = Wiping(Some(execution.vector()));
+        let mut output = Wiping::new(&execution);
         output
             .bytes()
             .try_extend_from_slice(bytes)
@@ -44,7 +44,7 @@ impl Plaintext {
         execution
             .charge_work(octets.pieces().len() as u64)
             .map_err(fail)?;
-        let mut output = Wiping(Some(execution.vector()));
+        let mut output = Wiping::new(&execution);
         output
             .bytes()
             .try_reserve_exact(octets.len())
@@ -108,7 +108,7 @@ pub fn legacy_password(password: &str, query: &Reader<'_>) -> Result<Plaintext> 
         .checked_mul(2)
         .ok_or_else(|| Error::schema(ErrorCode::LengthOverflow, FIELD, query.offset()))?;
     execution.charge_work(size as u64).map_err(fail)?;
-    let mut output = Wiping(Some(execution.vector()));
+    let mut output = Wiping::new(&execution);
     output.bytes().try_reserve_exact(size).map_err(fail)?;
     for ch in password.chars() {
         debug_assert!(u16::try_from(u32::from(ch)).is_ok());
@@ -129,14 +129,17 @@ impl Drop for Plaintext {
         self.0.zeroize();
     }
 }
-struct Wiping<W: Work>(Option<OwnedVec<u8, W>>);
+pub(crate) struct Wiping<W: Work>(Option<OwnedVec<u8, W>>);
 impl<W: Work> Wiping<W> {
-    fn bytes(&mut self) -> &mut OwnedVec<u8, W> {
+    pub(crate) fn new(work: &W) -> Self {
+        Self(Some(work.vector()))
+    }
+    pub(crate) fn bytes(&mut self) -> &mut OwnedVec<u8, W> {
         self.0
             .as_mut()
             .expect("buffer exists until consuming transfer")
     }
-    fn into_owned(mut self) -> Plaintext {
+    pub(crate) fn into_owned(mut self) -> Plaintext {
         Plaintext(self.0.take().expect("consuming transfer once").into_owned())
     }
 }

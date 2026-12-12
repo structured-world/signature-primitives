@@ -16,7 +16,7 @@ use super::{Error, charge};
 
 const DSA_COMPONENT_LIMIT: usize = 512;
 const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
-const DSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10040.4.1");
+pub(super) const DSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10040.4.1");
 const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 const P521: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
@@ -36,6 +36,21 @@ pub struct Key<'a> {
     len: usize,
 }
 
+/// Unsigned big-endian components of a DSA private key.
+#[derive(Clone, Copy)]
+pub struct DsaComponents<'a> {
+    /// Modulus.
+    pub p: &'a [u8],
+    /// Subgroup order.
+    pub q: &'a [u8],
+    /// Subgroup generator.
+    pub g: &'a [u8],
+    /// Public value.
+    pub y: &'a [u8],
+    /// Private scalar.
+    pub x: &'a [u8],
+}
+
 type EcInfo<'a> = PrivateKeyInfo<ObjectIdentifier, &'a OctetStringRef, BitStringRef<'a>>;
 type DsaInfo<'a> = PrivateKeyInfo<DsaParameters<'a>, DsaOctets<'a>, BitStringRef<'a>>;
 
@@ -45,6 +60,36 @@ enum Encoding<'a> {
 }
 
 impl<'a> Key<'a> {
+    /// Validate DSA components and plan their PKCS#8 encoding directly.
+    /// The caller sets the same magnitude limit as for traditional DSA DER.
+    pub fn from_dsa_components(
+        parts: DsaComponents<'a>,
+        limit: usize,
+        work: &impl Work,
+    ) -> Result<Self, Error> {
+        let integer = |bytes: &'a [u8]| {
+            charge(work, bytes.len())?;
+            if bytes.is_empty() {
+                return Err(Error::InvalidKey);
+            }
+            UintRef::new(bytes).map_err(|_| Error::InvalidKey)
+        };
+        let key = TraditionalDsa {
+            version: 0,
+            p: integer(parts.p)?,
+            q: integer(parts.q)?,
+            g: integer(parts.g)?,
+            y: integer(parts.y)?,
+            x: integer(parts.x)?,
+        };
+        let info = dsa_components(&key, limit, work)?;
+        let len = info.encoded_len().map_err(|_| Error::InvalidKey)?;
+        Ok(Self {
+            encoding: Encoding::Dsa(info),
+            len: usize::try_from(len).map_err(|_| Error::InvalidKey)?,
+        })
+    }
+
     /// Validate a DER key and plan its PKCS#8 encoding.
     ///
     /// Pass a family for a recognized PEM label, or `None` for structural
@@ -248,6 +293,14 @@ fn dsa<'a>(input: &'a [u8], limit: usize, work: &impl Work) -> Result<DsaInfo<'a
     if key.version != 0 {
         return Err(Error::InvalidKey);
     }
+    dsa_components(&key, limit, work)
+}
+
+fn dsa_components<'a>(
+    key: &TraditionalDsa<'a>,
+    limit: usize,
+    work: &impl Work,
+) -> Result<DsaInfo<'a>, Error> {
     let width = [key.p, key.q, key.g, key.y, key.x]
         .iter()
         .map(|value| value.as_bytes().len())
@@ -257,10 +310,10 @@ fn dsa<'a>(input: &'a [u8], limit: usize, work: &impl Work) -> Result<DsaInfo<'a
         return Err(Error::ComponentLimit);
     }
     match width {
-        0..=128 => check_dsa::<{ nlimbs(1024) }>(&key, work)?,
-        129..=256 => check_dsa::<{ nlimbs(2048) }>(&key, work)?,
-        257..=384 => check_dsa::<{ nlimbs(3072) }>(&key, work)?,
-        _ => check_dsa::<{ nlimbs(4096) }>(&key, work)?,
+        0..=128 => check_dsa::<{ nlimbs(1024) }>(key, work)?,
+        129..=256 => check_dsa::<{ nlimbs(2048) }>(key, work)?,
+        257..=384 => check_dsa::<{ nlimbs(3072) }>(key, work)?,
+        _ => check_dsa::<{ nlimbs(4096) }>(key, work)?,
     }
     Ok(PrivateKeyInfo::new(
         AlgorithmIdentifier {
@@ -303,8 +356,9 @@ fn check_dsa<const LIMBS: usize>(key: &TraditionalDsa<'_>, work: &impl Work) -> 
     // FIPS 186-4 §4.1: y = g^x mod p.
     let params = FixedMontyParams::new_vartime(modulus);
     let generator = FixedMontyForm::new(&generator, &params);
-    let expected = generator.pow_bounded_exp(&secret, exponent_bits).retrieve();
-    if expected != public {
+    let expected = Zeroizing::new(generator.pow_bounded_exp(&secret, exponent_bits));
+    let expected = Zeroizing::new(expected.retrieve());
+    if *expected != public {
         return Err(Error::InvalidKey);
     }
     Ok(())

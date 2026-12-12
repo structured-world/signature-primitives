@@ -21,7 +21,7 @@ password-protection = ["hmac", "dep:hmac", "dep:sha1", "dep:sha2", "dep:thiserro
 openssl = [
     "dep:aes", "dep:cbc", "dep:crypto-bigint", "dep:der", "dep:des",
     "dep:md-5", "dep:p256", "dep:p384", "dep:p521", "dep:pkcs8", "dep:sec1",
-    "dep:thiserror",
+    "dep:thiserror", "dep:sha2",
 ]
 
 [dependencies]

@@ -9,3 +9,8 @@ test material. Never use them outside tests.
   and `openssl dsa -outform DER` on the resulting key.
 - Reference PKCS#8: `openssl pkcs8 -topk8 -nocrypt -inform DER -outform DER`
   for each traditional DER key.
+- RSA: OpenSSL 4.1.1 `genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024`
+  with `-pkeyopt rsa_keygen_pubexp:` set to `3`, `65537`, or
+  `18446744073709551615`. The multiprime fixture uses 2048 bits and
+  `-pkeyopt rsa_keygen_primes:3`. Convert to unencrypted PKCS#8 DER with
+  `openssl pkcs8 -topk8 -nocrypt -outform DER`.

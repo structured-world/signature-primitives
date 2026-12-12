@@ -81,6 +81,19 @@ or return the accounted wiping `personal::Plaintext` expected by
 
 ### Importing traditional OpenSSL keys
 
+For key files that carry separate components, `openssl::rsa_from_exponents`
+recovers a two-prime RSA key from unsigned `n`, `e`, and `d` (including small
+public exponents). The caller can tighten the modulus size limit. Recovery is
+deterministic, bounded and variable-time. It reports an exhausted search
+separately from an inconsistent key or a resource refusal. The implementation
+uses fixed-width arithmetic and writes directly into one accounted wiping
+PKCS#8 buffer.
+
+`Key::from_dsa_components` accepts unsigned `p`, `q`, `g`, `y`, and `x` and
+uses the same validation, sizing and output path as traditional DSA DER.
+`openssl::private_component` reads PKCS#8 and returns RSA `d` or DSA `x`
+in accounted wiping storage, or absence for an unrelated algorithm.
+
 Enable the optional `openssl` feature for traditional PEM password envelopes
 and DER conversion of SEC1 EC and OpenSSL DSA keys to PKCS#8. Give
 `openssl::Envelope::read` the PEM headers and decrypt the decoded body in

@@ -27,8 +27,7 @@ pub use implicit_rejection::{
     ImplicitRejectionError, ImplicitRejectionKey, decrypt_pkcs1v15_implicit,
 };
 
-/// Largest supported modulus size. A caller may enforce a tighter bound.
-pub const MAX_MODULUS_BITS: usize = 16_384;
+pub use crate::key::rsa::MAX_MODULUS_BITS;
 
 /// The already selected signature scheme. PSS uses MGF1 and trailer 0xbc.
 #[derive(Debug, Clone, Copy)]

@@ -45,6 +45,9 @@ mod attribute_checks;
 #[path = "support/reference_fields.rs"]
 mod reference_fields;
 
+#[path = "support/trusted_list_profile.rs"]
+mod trusted_list_profile;
+
 #[path = "support/digest_class.rs"]
 mod digest_class;
 
@@ -172,6 +175,7 @@ struct Tree {
     attribute_routes: Vec<attribute_checks::Route>,
     qname_routes: Vec<attribute_checks::TypeRoute>,
     attribute_calls: Cell<usize>,
+    trusted_list: Option<trusted_list_profile::Projection>,
 }
 
 struct CounterEvidence {
@@ -306,6 +310,7 @@ impl Tree {
             attribute_routes: Vec::new(),
             qname_routes: Vec::new(),
             attribute_calls: Cell::new(0),
+            trusted_list: None,
             references: vec![
                 Reference {
                     node: 10,

@@ -3,6 +3,7 @@
 //! The reader projects Annex C structure and original lexical values. It neither
 //! evaluates certificate qualifications nor establishes trust in a list signer.
 
+pub mod profile;
 mod schema;
 #[cfg(test)]
 mod tests;

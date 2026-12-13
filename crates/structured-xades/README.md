@@ -26,6 +26,16 @@ opaque extension payloads and their original Critical flag preserved. Edition
 and scheme acceptance, datatype conversion, extension evaluation, trust
 bootstrap, acquisition and persistence belong to the caller.
 
+Use `trusted_list::profile::check` for ETSI TS 119 612 V2.4.1 clauses B.1.0
+and B.1.1. It checks the original direct Signature and exact list Reference,
+the enveloped-signature then exclusive C14N transforms, and exclusive `SignedInfo`
+canonicalization. The report preserves source identities, verified coverage and
+the independent operator-binding result. Give it the same signature's existing
+`certificate::Checked` receipt to check `SigningCertificateV2` and written key
+information. The XML adapter supplies original target and coverage evidence and
+uses its existing key readers. The caller authorizes the operator before
+providing authenticated coverage to `trusted_list::read`.
+
 ## Legacy directly incorporated properties
 
 Use `legacy::locate` with an explicit `Profile` for TS 101 903 V1.1.1, V1.2.2

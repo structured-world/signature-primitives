@@ -10,6 +10,22 @@ providers supply digest and signature operations: digests through the shared
 adding only XML `DigestMethod` resolution and classification. Application code supplies
 trust inputs and decides whether the resulting evidence meets its policy.
 
+## Authenticated trusted lists
+
+`trusted_list::read` projects scheme, provider, service, historical status,
+digital identity and qualification facts using ETSI TS 119 612 V2.4.1 clauses
+5.2 through 5.6 and Annex C. It reuses the XML adapter's original snapshot and
+scoped lexical access. Implement `trusted_list::AuthenticatedXml` with evidence
+that a caller-authorized signature covers the selected element. For an
+enveloped signature, only its own direct Signature subtree may be excluded.
+
+The visitor receives original node and parent identities and borrowed lexical
+values. It can stage retained facts under the current execution and commit them
+when the reader returns success. The result is a structural projection, with
+opaque extension payloads and their original Critical flag preserved. Edition
+and scheme acceptance, datatype conversion, extension evaluation, trust
+bootstrap, acquisition and persistence belong to the caller.
+
 ## Legacy directly incorporated properties
 
 Use `legacy::locate` with an explicit `Profile` for TS 101 903 V1.1.1, V1.2.2

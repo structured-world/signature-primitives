@@ -33,6 +33,7 @@ pub mod renewed;
 pub mod role;
 pub mod scalar;
 pub mod timestamp;
+pub mod trusted_list;
 pub mod unsigned;
 pub mod validation;
 pub mod xml;

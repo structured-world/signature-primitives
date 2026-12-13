@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.4](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.34.3...structured-cades-v0.34.4) - 2026-12-13
+
+### Added
+
+- *(xades)* read authenticated trusted lists ([#425](https://github.com/structured-world/signature-primitives/pull/425))
+
 ## [0.34.3](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.34.2...structured-cades-v0.34.3) - 2026-12-12
 
 ### Added

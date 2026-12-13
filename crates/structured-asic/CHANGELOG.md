@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.5](https://github.com/structured-world/signature-primitives/compare/structured-asic-v0.34.4...structured-asic-v0.34.5) - 2026-12-13
+
+### Added
+
+- *(xades)* check trusted-list signature profile ([#429](https://github.com/structured-world/signature-primitives/pull/429))
+
 ## [0.34.4](https://github.com/structured-world/signature-primitives/compare/structured-asic-v0.34.3...structured-asic-v0.34.4) - 2026-12-13
 
 ### Added

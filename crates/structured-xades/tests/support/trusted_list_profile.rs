@@ -165,6 +165,26 @@ fn tsl_profile_binds_exact_element_and_empty_uri_document_targets() {
 }
 
 #[test]
+fn tsl_profile_applies_any_uri_whitespace_before_classifying_target() {
+    // XMLDSig's anyURI attribute collapses XML whitespace before interpretation.
+    let Fixture {
+        mut tree,
+        root,
+        document,
+        ..
+    } = fixture();
+    tree.evidence_attributes[0].2 = " \t#list \r";
+    let fragment = inspect(&tree, root);
+    assert!(fragment.matches_b_1_0());
+    assert!(fragment.has_usable_coverage());
+    tree.evidence_attributes[0].2 = " \t\r\n";
+    tree.references[0].target = Some(document);
+    let empty = inspect(&tree, root);
+    assert!(empty.matches_b_1_0());
+    assert!(empty.has_usable_coverage());
+}
+
+#[test]
 fn tsl_profile_distinguishes_explicit_methods_from_actual_coverage() {
     // Correct URI spelling cannot substitute for verification evidence.
     let Fixture {

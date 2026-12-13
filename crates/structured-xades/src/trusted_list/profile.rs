@@ -368,15 +368,27 @@ impl<X: ProfileXml, W: Work> Profile<'_, '_, X, W> {
         let Some(target) = target else {
             return Ok(Reference::Missing);
         };
-        let uri = self
+        let fragment = self
             .access
-            .attribute(node, unqualified("URI"), |value| match value {
-                Some("") => Some(false),
-                Some(value) if value.starts_with('#') => Some(true),
-                _ => None,
+            .attribute(node, unqualified("URI"), |value| {
+                let Some(value) = value else {
+                    return Ok(None);
+                };
+                // XMLDSig 1.1 §4.4.3 declares URI as XSD anyURI. For its empty
+                // and fragment classes, XML whitespace trimming gives the
+                // classification after the collapse facet, without copying.
+                // https://www.w3.org/TR/2013/REC-xmldsig-core1-20130411/#sec-URI
+                // https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/#rf-whiteSpace
+                let value = self.access.trim_xml_whitespace(value)?;
+                Ok(match value {
+                    "" => Some(false),
+                    value if value.starts_with('#') => Some(true),
+                    _ => None,
+                })
             })
-            .map_err(Error::Access)?;
-        let Some(fragment) = uri else {
+            .map_err(Error::Access)?
+            .map_err(|cause| Error::Access(AccessError::Resource { node, cause }))?;
+        let Some(fragment) = fragment else {
             return Ok(Reference::Missing);
         };
         let exact = if fragment && self.equal(root, target)? {

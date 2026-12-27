@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.2](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.35.1...structured-jades-v0.35.2) - 2026-12-27
+
+### Added
+
+- *(ltv)* prepare qualified evidence lookup ([#456](https://github.com/structured-world/signature-primitives/pull/456))
+
 ## [0.35.1](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.35.0...structured-jades-v0.35.1) - 2026-12-27
 
 ### Added

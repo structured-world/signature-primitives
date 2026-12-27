@@ -49,6 +49,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "aead")]
+pub mod aead;
 pub mod digest;
 pub mod error;
 pub mod hash;

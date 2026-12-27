@@ -15,16 +15,22 @@ Enable `hmac` for the incremental `structured_asn1::hmac` API with SHA-1
 and SHA-2. Enable `legacy-hmac` for MD5 and RIPEMD-160 as well. Both feature
 sets support `no_std` and require neither CMS nor PKIX.
 
-**`no_std + alloc` by default · Rust 1.92+ · No cryptographic backend or I/O**
+Enable `aead` for `structured_asn1::aead` with AES-128/192/256-GCM and
+ChaCha20-Poly1305. The module uses fixed storage and no heap allocation.
+Use a unique nonce for each message under a key. Authenticate the entire
+ciphertext before decrypting it. Use an immutable source across passes or
+keep all output private until the second pass verifies the length and tag.
+
+**`no_std + alloc` by default · Rust 1.92+ · No mandatory cryptographic backend or I/O**
 
 ## Install
 
-These snippets target the coordinated 0.8 API family. Earlier releases keep
+These snippets target the coordinated 0.34 API family. Earlier releases keep
 their versioned guides on [docs.rs](https://docs.rs/crate/structured-asn1/latest).
 
 ```toml
 [dependencies]
-structured-asn1 = "0.20"
+structured-asn1 = "0.34"
 ```
 
 Enable the optional `std` feature for a standard-library integration, or name

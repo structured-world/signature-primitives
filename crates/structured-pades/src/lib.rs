@@ -23,6 +23,7 @@ pub mod material;
 mod model;
 pub mod permissions;
 pub mod prepare;
+pub mod produce;
 pub mod query;
 pub mod signature;
 mod stream;

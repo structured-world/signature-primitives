@@ -1,0 +1,358 @@
+//! Public producer round trips against independently generated wire inputs.
+use super::producer_fixtures::{DATE, Keys, pdf};
+use super::{crypto, support::ready};
+use crypto::tlv;
+use p256::ecdsa::{Signature, signature::hazmat::PrehashSigner};
+use sha2::{Digest, Sha256};
+use structured_asn1::Parser;
+use structured_asn1::Span;
+use structured_cms::timestamp::{Request, Response};
+use structured_ltv::source::Snapshot;
+use structured_pades::{
+    Limits, Session,
+    document::Document,
+    produce::{Error, Material, PdfSigner, SignatureOptions, TimestampOptions, Vri},
+    range::Slice,
+};
+use structured_pkix::Certificate;
+use structured_pkix::{
+    algorithm::{self, digest::Algorithm},
+    crl::CertificateList,
+    temporal::LeapTable,
+};
+
+fn hash(pdf: &[u8], ranges: [Span; 2]) -> Vec<u8> {
+    let mut hash = Sha256::new();
+    for span in ranges {
+        let start = usize::try_from(span.start).unwrap();
+        hash.update(&pdf[start..start + usize::try_from(span.length).unwrap()]);
+    }
+    hash.finalize().to_vec()
+}
+
+#[test]
+fn signed_revisions_preserve_the_original_and_each_previous_seal() {
+    // Check actual PDF coverage, the mandatory baseline profile and two
+    // independent TSA imprints, including the first seal in the second.
+    let keys = Keys::new();
+    let parser = Parser::der(crypto::memory());
+    let cert = Certificate::read(&parser, &keys.leaf, 0).unwrap();
+    let alg = tlv(48, &tlv(6, crypto::ECDSA));
+    let mut reader = parser.read(&alg, 0).unwrap();
+    let element = reader.next_element().unwrap().unwrap();
+    let signature = algorithm::read(&reader, &element, "signature").unwrap();
+    let signer = || PdfSigner {
+        certificate: &cert,
+        digest: Algorithm::Sha256,
+        signature,
+    };
+    let oracle = crypto::Oracle::new();
+    let mut bytes = pdf();
+    let session = Session::new(Limits::default(), crypto::memory());
+    let work = session.execution();
+    let source = Slice::new(
+        &bytes,
+        Snapshot {
+            document: 1u8,
+            generation: 0u8,
+        },
+    );
+    let doc = ready(Document::read(&source, &session, &work)).unwrap();
+    let prepare = |reserve| {
+        ready(doc.prepare_signature(
+            SignatureOptions {
+                field: "Approval",
+                claimed_time: DATE,
+                reserve,
+            },
+            signer(),
+            &oracle,
+            &work,
+        ))
+        .unwrap()
+    };
+    let pending = prepare(2048);
+    let sign = |input: &[u8]| {
+        let sig: Signature = keys.key.sign_prehash(&Sha256::digest(input)).unwrap();
+        sig.to_der()
+    };
+    let sig = sign(pending.signing_input());
+    let short = prepare(64);
+    assert!(matches!(
+        short.finish(&oracle, &reader, sig.as_bytes()),
+        Err(Error::Signature(
+            structured_cms::produce::FinishError::Mismatch
+        ))
+    ));
+    let short = prepare(64);
+    let other = sign(short.signing_input());
+    assert!(
+        matches!(short.finish(&oracle, &reader, other.as_bytes()), Err(Error::ShortContents{reserved:64, required}) if required>64)
+    );
+    let ranges = pending.byte_range();
+    let result = pending.finish(&oracle, &reader, sig.as_bytes()).unwrap();
+    assert_eq!(result.byte_range(), Some(ranges));
+    assert_eq!(result.base(), doc.stamp());
+    assert!(result.der_len().unwrap() < 2048);
+    bytes.extend_from_slice(result.as_bytes());
+    let root = Certificate::read(&parser, &keys.root, 0).unwrap();
+    renew(&keys, &parser, &root, &session, &oracle, &mut bytes);
+    super::check_levels(
+        &bytes,
+        &keys.root,
+        &keys.leaf,
+        &keys.tsa,
+        &keys.key,
+        &super::Case {
+            assertion: super::credentials::Case::Absent,
+            counter: false,
+            mode: 2,
+            status: None,
+        },
+    );
+    #[cfg(feature = "interop-tests")]
+    super::oracle::verify(&bytes, &keys.root);
+}
+
+fn renew(
+    keys: &Keys,
+    parser: &Parser,
+    root: &Certificate<'_>,
+    session: &Session,
+    oracle: &crypto::Oracle,
+    bytes: &mut Vec<u8>,
+) {
+    let work = session.execution();
+    let crl = CertificateList::read(parser, &keys.crl, 0).unwrap();
+    for generation in 1..=4 {
+        let next = {
+            let source = Slice::new(
+                bytes,
+                Snapshot {
+                    document: 1u8,
+                    generation,
+                },
+            );
+            let doc = ready(Document::read(&source, session, &work)).unwrap();
+            let catalogue = ready(doc.catalogue(&work)).unwrap();
+            assert!(catalogue.failures().is_empty());
+            let signed = catalogue.get(0).unwrap();
+            let container = ready(doc.container(signed, &work)).unwrap();
+            let (message, parent) = container.read(&work).unwrap();
+            let inner = structured_cades::source::Document::new(&message, &parent).unwrap();
+            let common = structured_cades::prepare::Preparation::read(
+                &inner,
+                &message.signers()[0],
+                structured_cades::Level::Basic,
+                &parent,
+            )
+            .unwrap();
+            let prepared = ready(structured_pades::prepare::Preparation::read(
+                &doc,
+                &container,
+                &common,
+                structured_pades::prepare::Level::Basic,
+                &parent,
+                &work,
+            ))
+            .unwrap();
+            assert!(prepared.all_basic_format_requirements_met());
+            let update = if generation % 2 == 1 {
+                let selected = catalogue.get(catalogue.len() - 1).unwrap();
+                let material = Material {
+                    certificates: core::slice::from_ref(root),
+                    crls: core::slice::from_ref(&crl),
+                    ocsp: &[],
+                };
+                ready(doc.add_material(
+                    &material,
+                    Some(Vri {
+                        signature: selected,
+                        update: DATE,
+                    }),
+                    &structured_cms::provider::ProviderSession::new(crypto::NameHash),
+                    &work,
+                ))
+                .unwrap()
+            } else {
+                timestamp(
+                    &doc,
+                    &parent,
+                    message.signers()[0]
+                        .digest_algorithm()
+                        .require_identifier()
+                        .unwrap(),
+                    generation,
+                    keys,
+                    oracle,
+                    bytes,
+                )
+            };
+            [bytes.as_slice(), update.as_bytes()].concat()
+        };
+        *bytes = next;
+    }
+}
+
+fn timestamp(
+    doc: &Document<'_, Slice<'_, u8, u8>>,
+    parent: &structured_asn1::Reader<'_>,
+    algorithm: structured_pkix::AlgorithmIdentifier<'_>,
+    generation: u8,
+    keys: &Keys,
+    oracle: &crypto::Oracle,
+    bytes: &[u8],
+) -> structured_pades::produce::Increment<u8, u8> {
+    let parser = Parser::der(crypto::memory());
+    let work = crypto::memory();
+    let validation = ready(doc.validation(doc.revisions() - 1, &work)).unwrap();
+    assert!(validation.all_vri_material_in_dss());
+    assert_eq!(validation.vri().len(), usize::from(generation / 2));
+    let nonce = [generation];
+    let options = || TimestampOptions {
+        field: if generation == 2 { "Time1" } else { "Time2" },
+        reserve: 2048,
+        algorithm,
+        nonce: &nonce,
+    };
+    let pending = ready(doc.prepare_timestamp(options(), oracle, parent)).unwrap();
+    let ranges = pending.byte_range();
+    let request = pending.request();
+    let mut r = parser.read(request, 0).unwrap();
+    let value = r.next_element().unwrap().unwrap();
+    let imprint = Request::read(&r, &value)
+        .unwrap()
+        .imprint()
+        .hashed()
+        .as_one()
+        .unwrap()
+        .to_vec();
+    let utc = LeapTable::new(0, 2_000_000_000, &[]).unwrap();
+    for (bad_hash, bad_nonce) in [(true, false), (false, true)] {
+        let wrong = keys.issue(request, bad_hash, bad_nonce);
+        let response = Response::read(&mut parser.read(&wrong, 0).unwrap()).unwrap();
+        let again = ready(doc.prepare_timestamp(options(), oracle, parent)).unwrap();
+        assert!(
+            again
+                .finish(&response, keys.tsa_certificate(&response), &utc)
+                .is_err()
+        );
+    }
+    let issued = keys.issue(request, false, false);
+    let response = Response::read(&mut parser.read(&issued, 0).unwrap()).unwrap();
+    let mut invalid = issued.clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    let wrong = Response::read(&mut parser.read(&invalid, 0).unwrap()).unwrap();
+    let again = ready(doc.prepare_timestamp(options(), oracle, parent)).unwrap();
+    assert!(matches!(
+        again.finish(&wrong, keys.tsa_certificate(&wrong), &utc),
+        Err(Error::Response(_))
+    ));
+    let update = pending
+        .finish(&response, keys.tsa_certificate(&response), &utc)
+        .unwrap();
+    assert_eq!(hash(&[bytes, update.as_bytes()].concat(), ranges), imprint);
+    update
+}
+
+struct Changing<'a> {
+    original: Slice<'a, u8, u8>,
+    generation: core::cell::Cell<u8>,
+    reads: core::cell::Cell<usize>,
+}
+
+impl structured_pades::range::RangeSource for Changing<'_> {
+    type Document = u8;
+    type Generation = u8;
+    type Error = core::convert::Infallible;
+    fn stamp(&self) -> structured_pades::range::Stamp<u8, u8> {
+        let mut stamp = self.original.stamp();
+        stamp.snapshot.generation = self.generation.get();
+        stamp
+    }
+    async fn read_at<'q, W: structured_asn1::memory::Work + 'q>(
+        &'q self,
+        offset: u64,
+        output: &'q mut [u8],
+        work: &'q W,
+    ) -> Result<usize, structured_pades::range::ReadError<Self::Error>> {
+        self.reads.set(self.reads.get() + 1);
+        self.original.read_at(offset, output, work).await
+    }
+}
+
+#[test]
+fn original_source_and_permissions_gate_signing() {
+    // Neither a changed generation nor an exhausted operation may return
+    // an increment. A certification signature forbids ordinary approval.
+    let keys = Keys::new();
+    let parser = Parser::der(crypto::memory());
+    let cert = Certificate::read(&parser, &keys.leaf, 0).unwrap();
+    let alg = tlv(48, &tlv(6, crypto::ECDSA));
+    let mut reader = parser.read(&alg, 0).unwrap();
+    let element = reader.next_element().unwrap().unwrap();
+    let signature = algorithm::read(&reader, &element, "signature").unwrap();
+    let signer = || PdfSigner {
+        certificate: &cert,
+        digest: Algorithm::Sha256,
+        signature,
+    };
+    let options = || SignatureOptions {
+        field: "New",
+        claimed_time: DATE,
+        reserve: 2048,
+    };
+    let oracle = crypto::Oracle::new();
+    let session = Session::new(Limits::default(), crypto::memory());
+    let work = session.execution();
+    let bytes = pdf();
+    let snapshot = Snapshot {
+        document: 1u8,
+        generation: 0u8,
+    };
+    let source = Changing {
+        original: Slice::new(&bytes, snapshot),
+        generation: 0.into(),
+        reads: 0.into(),
+    };
+    let doc = ready(Document::read(&source, &session, &work)).unwrap();
+    let pending = ready(doc.prepare_signature(options(), signer(), &oracle, &work)).unwrap();
+    let signature_value: Signature = keys
+        .key
+        .sign_prehash(&Sha256::digest(pending.signing_input()))
+        .unwrap();
+    let reads = source.reads.get();
+    source.generation.set(1);
+    assert!(matches!(
+        pending.finish(&oracle, &reader, signature_value.to_der().as_bytes()),
+        Err(Error::Pdf(_))
+    ));
+    assert_eq!(source.reads.get(), reads);
+    assert_eq!(oracle.signatures.get(), 0);
+    source.generation.set(0);
+    let current = crypto::memory();
+    let pending = ready(doc.prepare_signature(options(), signer(), &oracle, &current)).unwrap();
+    current
+        .charge_work(current.work_remaining() as u64)
+        .unwrap();
+    assert!(
+        pending
+            .finish(&oracle, &reader, signature_value.to_der().as_bytes())
+            .is_err()
+    );
+    assert_eq!(oracle.signatures.get(), 0);
+    let certified =
+        super::signed_pdf_with_permission(&keys.root, &keys.leaf, &keys.key, false, Some("1"));
+    let source = Slice::new(
+        &certified.bytes,
+        Snapshot {
+            document: 2u8,
+            generation: 0u8,
+        },
+    );
+    let doc = ready(Document::read(&source, &session, &work)).unwrap();
+    assert!(matches!(
+        ready(doc.prepare_signature(options(), signer(), &oracle, &work)),
+        Err(Error::Permission)
+    ));
+}

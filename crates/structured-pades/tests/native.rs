@@ -10,6 +10,10 @@ mod crypto;
 #[cfg(feature = "interop-tests")]
 #[path = "support/oracle.rs"]
 mod oracle;
+#[path = "support/producer_fixtures.rs"]
+mod producer_fixtures;
+#[path = "support/production.rs"]
+mod production;
 mod support;
 use core::fmt::Write as _;
 use p256::ecdsa::SigningKey;
@@ -1089,10 +1093,6 @@ fn actual_pdf_range_and_signer_binding_do_not_require_forbidden_cms_signing_time
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "all source, credential and archive combinations retain live PKI and CRL receipts through the complete LT and LTA composition"
-)]
 fn full_lt_and_lta_link_actual_tsa_status_material_and_original_revision() {
     // Real PDF/CMS/TSA signatures and an authenticated complete CRL establish
     // every actor/material input. Unassessed protection stays negative even
@@ -1147,440 +1147,469 @@ fn full_lt_and_lta_link_actual_tsa_status_material_and_original_revision() {
                         + b"/Contents <".len();
                     pdf.bytes[start] = b'0';
                 }
-                let source = Slice::new(
+                check_levels(
                     &pdf.bytes,
-                    Snapshot {
-                        document: 1u8,
-                        generation: 0u8,
+                    &root_bytes,
+                    &leaf_bytes,
+                    &tsa_bytes,
+                    &signer,
+                    &Case {
+                        assertion,
+                        counter,
+                        mode,
+                        status: Some((&vri_name, &original_crl)),
                     },
                 );
-                let session = Session::new(Limits::default(), crypto::memory());
-                let work = session.execution();
-                let document = support::ready(Document::read(&source, &session, &work)).unwrap();
-                let catalogue = support::ready(document.catalogue(&work)).unwrap();
-                let signature = catalogue.get(0).unwrap();
-                let container = support::ready(document.container(signature, &work)).unwrap();
-                let (message, parent) = container.read(&work).unwrap();
-                let inner = structured_cades::source::Document::new(&message, &parent).unwrap();
-                let common = structured_cades::prepare::Preparation::read(
-                    &inner,
-                    &message.signers()[0],
-                    structured_cades::Level::Basic,
-                    &parent,
-                )
-                .unwrap();
-                let prepared = support::ready(Preparation::read(
-                    &document,
-                    &container,
-                    &common,
-                    Level::Archival,
-                    &parent,
-                    &work,
-                ))
-                .unwrap();
-                let root = message
-                    .certificates()
-                    .iter()
-                    .find(|value| value.as_bytes() == root_bytes)
-                    .unwrap();
-                let leaf = message
-                    .certificates()
-                    .iter()
-                    .find(|value| value.as_bytes() == leaf_bytes)
-                    .unwrap();
-                let oracle = crypto::Oracle::new();
-                let interval = Interval::between(
-                    leaf.tbs().validity().not_before().seconds(),
-                    leaf.tbs().validity().not_after().seconds(),
-                );
-                let context = ValidationContext {
-                    execution: &work,
-                    interval,
-                    policy: path::Policy::default(),
-                    bounds: ValidationBounds::default(),
-                    verifier: &oracle,
-                    watch: &(),
-                    recognizer: &(),
-                };
-                let PathOutcome::Accepted(path) =
-                    pki::check_path(&[leaf], Anchor::from_certificate(root), &context).unwrap()
-                else {
-                    panic!("actual original root path")
-                };
-                let mathematical = support::ready(prepared.verify(
-                    &document,
-                    &oracle,
-                    path.members().last().unwrap().key(),
-                    &parent,
-                ))
-                .unwrap();
-                let bound = mathematical
-                    .bind(leaf, Some(&path), &oracle, &parent)
-                    .unwrap();
-                let counters = structured_cades::counters::bind(&common, &parent, |context| {
-                    context.check(&oracle, leaf, &path)
-                })
-                .unwrap();
-                let basic =
-                    structured_pades::basic::basic(&bound, counters.paths().unwrap(), &parent)
-                        .unwrap();
-                // EN319142-1 §6.3 excludes CAdES attributes absent from Table1,
-                // including countersignature. Its genuine math/path still remains available.
-                assert!(bound.binding().is_bound());
-                assert_eq!(
-                    basic.all_basic_requirements_met(),
-                    !counter,
-                    "counter={counter}, mode={mode}, findings={:?}",
-                    prepared.findings()
-                );
-                assert_eq!(
-                    pki::CounterReceipts::len(basic.counters()),
-                    usize::from(counter)
-                );
-                let history =
-                    support::ready(document.validation_history(signature, &work)).unwrap();
-                let required = document
-                    .timestamp_requirements(&basic, &history, &work)
-                    .unwrap();
-                let query = document.query(&work);
-                if bad_last {
-                    // A broken later envelope remains a required original occurrence.
-                    // Current assessment never substitutes the earlier valid DTS.
-                    assert_eq!(required.document_timestamps().len(), 2);
-                    let sources =
-                        support::ready(document.timestamp_sources(&required, &work)).unwrap();
-                    assert!(matches!(
-                        sources.get(1, &work).unwrap().unwrap(),
-                        structured_pades::timestamp::sources::Slot::Unreadable(_)
-                    ));
-                    let reports: [Option<&Unassessed<'_>>; 2] = [None, None];
-                    let seals =
-                        structured_pades::baseline::seals(&required, &reports, &query).unwrap();
-                    let current = structured_pades::baseline::assess(
-                        structured_pades::baseline::Selection::Current,
-                        None,
-                        &seals,
-                        &query,
-                    )
-                    .unwrap();
-                    assert_eq!(current.ordinal(), Some(1));
-                    assert_eq!(current.revision(), Some(3));
-                    assert!(!current.all_profile_requirements_met());
-                    let earlier = structured_pades::baseline::assess(
-                        structured_pades::baseline::Selection::AtSource(0),
-                        None,
-                        &seals,
-                        &query,
-                    )
-                    .unwrap();
-                    assert_eq!(earlier.ordinal(), Some(0));
-                    assert_eq!(earlier.revision(), Some(2));
-                    assert_eq!(seals.len(), 2);
-                    continue;
-                }
-                let parsed = history.parse(&work).unwrap();
-                let naming = structured_cms::provider::ProviderSession::new(crypto::NameHash);
-                let status_vri = parsed.revisions()[1]
-                    .bind_status_vri(0, &naming, &work)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(status_vri.vri().name().as_slice(), vri_name.as_bytes());
-                assert_eq!(status_vri.item(), 0);
-                assert_eq!(
-                    status_vri.signature().as_bytes(),
-                    original_crl.signature_value().as_bytes()
-                );
-                let sources = support::ready(document.timestamp_sources(&required, &work)).unwrap();
-                let models = sources.parse(&work).unwrap();
-                let pool = structured_cades::material::Pool::read(&common, &parent).unwrap();
-                let query = document.query(&work);
-                let material =
-                    support::ready(parsed.index(&basic, &pool, &models, &naming, &query)).unwrap();
-                let token = models.token(0, &work).unwrap().unwrap();
-                let token_parent = models.reader(0, &work).unwrap().unwrap();
-                let tsa = token
-                    .message()
-                    .certificates()
-                    .iter()
-                    .find(|value| value.as_bytes() == tsa_bytes)
-                    .unwrap();
-                let context = ValidationContext {
-                    execution: &work,
-                    interval,
-                    policy: path::Policy::default(),
-                    bounds: ValidationBounds::default(),
-                    verifier: &oracle,
-                    watch: &(),
-                    recognizer: &(),
-                };
-                let PathOutcome::Accepted(tsa_path) =
-                    pki::check_path(&[tsa], Anchor::from_certificate(root), &context).unwrap()
-                else {
-                    panic!("actual original TSA path")
-                };
-                let utc = structured_pkix::temporal::LeapTable::new(0, 2_000_000_000, &[]).unwrap();
-                let context = structured_cms::timestamp::CheckContext {
-                    certificate: tsa,
-                    certificate_parent: &token_parent,
-                    key: tsa_path.members().last().unwrap().key(),
-                    requested: None,
-                    utc: &utc,
-                    reference: None,
-                    window: None,
-                    policy_accuracy: None,
-                };
-                let timestamp_parents: Vec<_> = (0..required.document_timestamps().len())
-                    .map(|ordinal| models.reader(ordinal, &work).unwrap().unwrap())
-                    .collect();
-                let mut actors = Vec::new();
-                for (ordinal, reader) in timestamp_parents.iter().enumerate() {
-                    let structured_pades::timestamp::sources::Slot::Value(timestamp_container) =
-                        sources.get(ordinal, &work).unwrap().unwrap()
-                    else {
-                        panic!("actual original DTS source")
-                    };
-                    let token = models.token(ordinal, &work).unwrap().unwrap();
-                    let checked = support::ready(document.check_timestamp(
-                        timestamp_container,
-                        token,
-                        &oracle,
-                        reader,
-                        &context,
-                        |_, _| Ok::<_, core::convert::Infallible>(true),
-                    ))
-                    .unwrap();
-                    actors.push(checked.into_actor(signature, &work).unwrap().unwrap());
-                }
-                let receipts: Vec<_> = actors
-                    .iter()
-                    .map(|actor| {
-                        let pki::TimestampBinding::Bound(receipt) =
-                            tsa_path.bind_timestamp(actor, &utc, &work).unwrap()
-                        else {
-                            panic!("actual static TSA signer/key/interval")
-                        };
-                        receipt
-                    })
-                    .collect();
-                let tsa_paths: Vec<_> = receipts.iter().collect();
-                let structured_ltv::timestamp::TimestampPathBinding::Bound(paths) =
-                    required.all().bind_paths(&tsa_paths, &query).unwrap()
-                else {
-                    panic!("complete original TSA census")
-                };
-                let timed =
-                    structured_pades::baseline::timestamped(&basic, &required, &paths, &query)
-                        .unwrap();
-                assert_eq!(timed.all_static_time_requirements_met(), !counter);
-                if counter {
-                    assert!(
-                        matches!(basic.authenticate_credentials(&credentials::Empty, &query),
-            Err(structured_pades::credential::Error::Nonconforming { location }) if location == signature.location())
-                    );
-                    continue;
-                }
-                let owner = credentials::Owner {
-                    certificate: leaf,
-                    key: *signer.verifying_key(),
-                    authentications: core::cell::Cell::new(0),
-                    visits: core::cell::Cell::new(0),
-                };
-                let authenticated = basic.authenticate_credentials(&owner, &query).unwrap();
-                let expected = if assertion == credentials::Case::Absent {
-                    0
-                } else {
-                    2
-                };
-                assert_eq!(authenticated.common().root().len(), expected);
-                assert_eq!(owner.authentications.get(), expected);
-                if assertion == credentials::Case::Invalid {
-                    assert!(authenticated.complete(&work).unwrap().is_none());
-                    assert!(matches!(
-                        authenticated.common().root()[1].outcome(),
-                        structured_cades::credential::Outcome::Authentication(
-                            structured_ltv::credential::Authentication::Rejected
-                        )
-                    ));
-                    continue;
-                }
-                let credentials = authenticated.complete(&work).unwrap().unwrap();
-                let participants = basic.participants(&credentials, &paths, &query).unwrap();
-                assert_eq!(
-                    participants.entries().len(),
-                    1 + usize::from(counter) + actors.len() + expected
-                );
-                let crl = parsed.revisions()[1]
-                    .values()
-                    .iter()
-                    .find_map(|value| match value {
-                        structured_pades::material::Value::Crl(value) => Some(value),
-                        _ => None,
-                    })
-                    .unwrap();
-                let structured_pkix::crl::Authentication::Authenticated(crl) = crl
-                    .authenticate(
-                        root,
-                        structured_pkix::path::EffectiveKey::standing(root.tbs().public_key()),
-                        &oracle,
-                        &work,
-                    )
-                    .unwrap()
-                else {
-                    panic!("actual complete CRL authentication")
-                };
-                let at = crl.crl().tbs().this_update().instant().into();
-                let evaluation = structured_pkix::crl::Evaluation {
-                    now: at,
-                    utc: &utc,
-                    execution: &work,
-                    origin: structured_pkix::crl::SourceOrigin::Cached,
-                };
-                let structured_pkix::crl::CompleteEvidence::Facts(signer_status) =
-                    crl.evaluate(leaf, &evaluation).unwrap()
-                else {
-                    panic!("actual signer CRL target")
-                };
-                let structured_pkix::crl::CompleteEvidence::Facts(tsa_status) =
-                    crl.evaluate(tsa, &evaluation).unwrap()
-                else {
-                    panic!("actual TSA CRL target")
-                };
-                let authorities = pki::CrlAuthorities::Complete(pki::CrlAuthority::Anchor);
-                let pki::CrlReadingBinding::Bound(signer_status) = path
-                    .bind_crl_reading(
-                        0,
-                        pki::CrlReading::Complete(&signer_status),
-                        authorities,
-                        &utc,
-                        &work,
-                    )
-                    .unwrap()
-                else {
-                    panic!("actual signer status authority")
-                };
-                let pki::CrlReadingBinding::Bound(tsa_status) = tsa_path
-                    .bind_crl_reading(
-                        0,
-                        pki::CrlReading::Complete(&tsa_status),
-                        authorities,
-                        &utc,
-                        &work,
-                    )
-                    .unwrap()
-                else {
-                    panic!("actual TSA status authority")
-                };
-                let signer_entries = [pki::MemberStatus::CrlReading(&signer_status)];
-                let tsa_entries = [pki::MemberStatus::CrlReading(&tsa_status)];
-                let signer_statuses = path.status_census(at, &signer_entries, &work).unwrap();
-                let tsa_statuses = tsa_path.status_census(at, &tsa_entries, &work).unwrap();
-                let supplied = [
-                    pki::AuthorityNode {
-                        statuses: &signer_statuses,
-                        responders: &[],
-                    },
-                    pki::AuthorityNode {
-                        statuses: &tsa_statuses,
-                        responders: &[],
-                    },
-                ];
-                let mut roots = vec![&signer_statuses; 1 + usize::from(counter)];
-                roots.extend((0..actors.len()).map(|_| &tsa_statuses));
-                let inputs = participants
-                    .close_statuses(&roots, &supplied, &query)
-                    .unwrap();
-                let x509 = material
-                    .check_participants(&inputs, &paths, &query)
-                    .unwrap();
-                assert!(x509.all_x509_requirements_met());
-                let credential_material = structured_pades::material::credentials::check(
-                    &basic,
-                    &credentials,
-                    required.all(),
-                    &material,
-                    &structured_pades::material::credentials::Scope::whole(),
-                    &owner,
-                    &query,
-                )
-                .unwrap();
-                let long_term = structured_pades::baseline::long_term(
-                    &timed,
-                    &x509,
-                    &credential_material,
-                    &query,
-                )
-                .unwrap();
-                assert!(long_term.all_material_requirements_met());
-                let archive = actors.len() - 1;
-                let actor = &actors[archive];
-                let prior = required.before_archive(archive, actor, &work).unwrap();
-                let structured_ltv::timestamp::TimestampPathBinding::Bound(prior_paths) =
-                    prior.bind_paths(&tsa_paths[..archive], &query).unwrap()
-                else {
-                    panic!("the archive's own TSA is not preceding material")
-                };
-                let prior_participants = basic
-                    .participants(&credentials, &prior_paths, &query)
-                    .unwrap();
-                let mut prior_roots = vec![&signer_statuses; 1 + usize::from(counter)];
-                prior_roots.extend((0..archive).map(|_| &tsa_statuses));
-                let prior_inputs = prior_participants
-                    .close_statuses(&prior_roots, &supplied, &query)
-                    .unwrap();
-                let coverage = required
-                    .material_coverage(archive, actor, &material, &query)
-                    .unwrap();
-                let prior_x509 = material
-                    .archived_participants(&prior_inputs, &coverage, actor, &query)
-                    .unwrap();
-                let prior_credentials = structured_pades::material::credentials::check(
-                    &basic,
-                    &credentials,
-                    &prior,
-                    &material,
-                    &structured_pades::material::credentials::Scope::Before {
-                        coverage: &coverage,
-                        actor,
-                    },
-                    &owner,
-                    &query,
-                )
-                .unwrap();
-                let seal = structured_pades::baseline::archive_material(
-                    &prior_x509,
-                    &prior_credentials,
-                    &query,
-                )
-                .unwrap();
-                assert!(seal.all_material_covered());
-                let mut reports = vec![None; actors.len()];
-                reports[archive] = Some(&seal);
-                let seals = structured_pades::baseline::seals(&required, &reports, &query).unwrap();
-                let profile = structured_pades::baseline::assess(
-                    structured_pades::baseline::Selection::Current,
-                    Some(&long_term),
-                    &seals,
-                    &query,
-                )
-                .unwrap();
-                assert_eq!(profile.ordinal(), Some(archive));
-                assert_eq!(profile.revision(), Some(2 + archive));
-                assert_eq!(profile.all_profile_requirements_met(), !counter);
-                let reports = vec![None; actors.len()];
-                let seals = structured_pades::baseline::seals(&required, &reports, &query).unwrap();
-                let missing = structured_pades::baseline::assess(
-                    structured_pades::baseline::Selection::Current,
-                    Some(&long_term),
-                    &seals,
-                    &query,
-                )
-                .unwrap();
-                assert_eq!(missing.all_long_term_requirements_met(), !counter);
-                assert_eq!(missing.material_covered(), None);
-                assert!(!missing.all_profile_requirements_met());
-                assert_eq!(owner.authentications.get(), expected);
-                assert_eq!(owner.visits.get(), expected * 2);
             }
         }
     }
+}
+
+struct Case<'a> {
+    assertion: credentials::Case,
+    counter: bool,
+    mode: usize,
+    status: Option<(&'a str, &'a structured_pkix::crl::CertificateList<'a>)>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The complete LT and LTA checks retain all borrowed PKI and CRL evidence through the final profile."
+)]
+fn check_levels(
+    bytes: &[u8],
+    root_bytes: &[u8],
+    leaf_bytes: &[u8],
+    tsa_bytes: &[u8],
+    signer: &SigningKey,
+    case: &Case<'_>,
+) {
+    let Case {
+        assertion,
+        counter,
+        mode,
+        status,
+    } = *case;
+    let bad_last = mode == 1;
+    let source = Slice::new(
+        bytes,
+        Snapshot {
+            document: 1u8,
+            generation: 0u8,
+        },
+    );
+    let session = Session::new(Limits::default(), crypto::memory());
+    let work = session.execution();
+    let document = support::ready(Document::read(&source, &session, &work)).unwrap();
+    let catalogue = support::ready(document.catalogue(&work)).unwrap();
+    let signature = catalogue.get(0).unwrap();
+    let container = support::ready(document.container(signature, &work)).unwrap();
+    let (message, parent) = container.read(&work).unwrap();
+    let inner = structured_cades::source::Document::new(&message, &parent).unwrap();
+    let common = structured_cades::prepare::Preparation::read(
+        &inner,
+        &message.signers()[0],
+        structured_cades::Level::Basic,
+        &parent,
+    )
+    .unwrap();
+    let prepared = support::ready(Preparation::read(
+        &document,
+        &container,
+        &common,
+        Level::Archival,
+        &parent,
+        &work,
+    ))
+    .unwrap();
+    let root_parser = structured_asn1::Parser::der(crypto::memory());
+    let external = structured_pkix::Certificate::read(&root_parser, root_bytes, 0).unwrap();
+    let root = message
+        .certificates()
+        .iter()
+        .find(|value| value.as_bytes() == root_bytes)
+        .unwrap_or(&external);
+    let leaf = message
+        .certificates()
+        .iter()
+        .find(|value| value.as_bytes() == leaf_bytes)
+        .unwrap();
+    let oracle = crypto::Oracle::new();
+    let interval = Interval::between(
+        leaf.tbs().validity().not_before().seconds(),
+        leaf.tbs().validity().not_after().seconds(),
+    );
+    let context = ValidationContext {
+        execution: &work,
+        interval,
+        policy: path::Policy::default(),
+        bounds: ValidationBounds::default(),
+        verifier: &oracle,
+        watch: &(),
+        recognizer: &(),
+    };
+    let PathOutcome::Accepted(path) =
+        pki::check_path(&[leaf], Anchor::from_certificate(root), &context).unwrap()
+    else {
+        panic!("actual original root path")
+    };
+    let mathematical = support::ready(prepared.verify(
+        &document,
+        &oracle,
+        path.members().last().unwrap().key(),
+        &parent,
+    ))
+    .unwrap();
+    let bound = mathematical
+        .bind(leaf, Some(&path), &oracle, &parent)
+        .unwrap();
+    let counters = structured_cades::counters::bind(&common, &parent, |context| {
+        context.check(&oracle, leaf, &path)
+    })
+    .unwrap();
+    let basic = structured_pades::basic::basic(&bound, counters.paths().unwrap(), &parent).unwrap();
+    // EN319142-1 §6.3 excludes CAdES attributes absent from Table1,
+    // including countersignature. Its genuine math/path still remains available.
+    assert!(bound.binding().is_bound());
+    assert_eq!(
+        basic.all_basic_requirements_met(),
+        !counter,
+        "counter={counter}, mode={mode}, findings={:?}",
+        prepared.findings()
+    );
+    assert_eq!(
+        pki::CounterReceipts::len(basic.counters()),
+        usize::from(counter)
+    );
+    let history = support::ready(document.validation_history(signature, &work)).unwrap();
+    let required = document
+        .timestamp_requirements(&basic, &history, &work)
+        .unwrap();
+    let query = document.query(&work);
+    if bad_last {
+        // A broken later envelope remains a required original occurrence.
+        // Current assessment never substitutes the earlier valid DTS.
+        assert_eq!(required.document_timestamps().len(), 2);
+        let sources = support::ready(document.timestamp_sources(&required, &work)).unwrap();
+        assert!(matches!(
+            sources.get(1, &work).unwrap().unwrap(),
+            structured_pades::timestamp::sources::Slot::Unreadable(_)
+        ));
+        let reports: [Option<&Unassessed<'_>>; 2] = [None, None];
+        let seals = structured_pades::baseline::seals(&required, &reports, &query).unwrap();
+        let current = structured_pades::baseline::assess(
+            structured_pades::baseline::Selection::Current,
+            None,
+            &seals,
+            &query,
+        )
+        .unwrap();
+        assert_eq!(current.ordinal(), Some(1));
+        assert_eq!(current.revision(), Some(3));
+        assert!(!current.all_profile_requirements_met());
+        let earlier = structured_pades::baseline::assess(
+            structured_pades::baseline::Selection::AtSource(0),
+            None,
+            &seals,
+            &query,
+        )
+        .unwrap();
+        assert_eq!(earlier.ordinal(), Some(0));
+        assert_eq!(earlier.revision(), Some(2));
+        assert_eq!(seals.len(), 2);
+        return;
+    }
+    let parsed = history.parse(&work).unwrap();
+    let naming = structured_cms::provider::ProviderSession::new(crypto::NameHash);
+    if let Some((vri_name, original_crl)) = status {
+        let status_vri = parsed.revisions()[1]
+            .bind_status_vri(0, &naming, &work)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_vri.vri().name().as_slice(), vri_name.as_bytes());
+        assert_eq!(status_vri.item(), 0);
+        assert_eq!(
+            status_vri.signature().as_bytes(),
+            original_crl.signature_value().as_bytes()
+        );
+    }
+    let sources = support::ready(document.timestamp_sources(&required, &work)).unwrap();
+    let models = sources.parse(&work).unwrap();
+    let pool = structured_cades::material::Pool::read(&common, &parent).unwrap();
+    let query = document.query(&work);
+    let material = support::ready(parsed.index(&basic, &pool, &models, &naming, &query)).unwrap();
+    let token = models.token(0, &work).unwrap().unwrap();
+    let token_parent = models.reader(0, &work).unwrap().unwrap();
+    let tsa = token
+        .message()
+        .certificates()
+        .iter()
+        .find(|value| value.as_bytes() == tsa_bytes)
+        .unwrap();
+    let context = ValidationContext {
+        execution: &work,
+        interval,
+        policy: path::Policy::default(),
+        bounds: ValidationBounds::default(),
+        verifier: &oracle,
+        watch: &(),
+        recognizer: &(),
+    };
+    let PathOutcome::Accepted(tsa_path) =
+        pki::check_path(&[tsa], Anchor::from_certificate(root), &context).unwrap()
+    else {
+        panic!("actual original TSA path")
+    };
+    let utc = structured_pkix::temporal::LeapTable::new(0, 2_000_000_000, &[]).unwrap();
+    let context = structured_cms::timestamp::CheckContext {
+        certificate: tsa,
+        certificate_parent: &token_parent,
+        key: tsa_path.members().last().unwrap().key(),
+        requested: None,
+        utc: &utc,
+        reference: None,
+        window: None,
+        policy_accuracy: None,
+    };
+    let timestamp_parents: Vec<_> = (0..required.document_timestamps().len())
+        .map(|ordinal| models.reader(ordinal, &work).unwrap().unwrap())
+        .collect();
+    let mut actors = Vec::new();
+    for (ordinal, reader) in timestamp_parents.iter().enumerate() {
+        let structured_pades::timestamp::sources::Slot::Value(timestamp_container) =
+            sources.get(ordinal, &work).unwrap().unwrap()
+        else {
+            panic!("actual original DTS source")
+        };
+        let token = models.token(ordinal, &work).unwrap().unwrap();
+        let checked = support::ready(document.check_timestamp(
+            timestamp_container,
+            token,
+            &oracle,
+            reader,
+            &context,
+            |_, _| Ok::<_, core::convert::Infallible>(true),
+        ))
+        .unwrap();
+        actors.push(checked.into_actor(signature, &work).unwrap().unwrap());
+    }
+    let receipts: Vec<_> = actors
+        .iter()
+        .map(|actor| {
+            let pki::TimestampBinding::Bound(receipt) =
+                tsa_path.bind_timestamp(actor, &utc, &work).unwrap()
+            else {
+                panic!("actual static TSA signer/key/interval")
+            };
+            receipt
+        })
+        .collect();
+    let tsa_paths: Vec<_> = receipts.iter().collect();
+    let structured_ltv::timestamp::TimestampPathBinding::Bound(paths) =
+        required.all().bind_paths(&tsa_paths, &query).unwrap()
+    else {
+        panic!("complete original TSA census")
+    };
+    let timed = structured_pades::baseline::timestamped(&basic, &required, &paths, &query).unwrap();
+    assert_eq!(timed.all_static_time_requirements_met(), !counter);
+    if counter {
+        assert!(
+            matches!(basic.authenticate_credentials(&credentials::Empty, &query),
+            Err(structured_pades::credential::Error::Nonconforming { location }) if location == signature.location())
+        );
+        return;
+    }
+    let owner = credentials::Owner {
+        certificate: leaf,
+        key: *signer.verifying_key(),
+        authentications: core::cell::Cell::new(0),
+        visits: core::cell::Cell::new(0),
+    };
+    let authenticated = basic.authenticate_credentials(&owner, &query).unwrap();
+    let expected = if assertion == credentials::Case::Absent {
+        0
+    } else {
+        2
+    };
+    assert_eq!(authenticated.common().root().len(), expected);
+    assert_eq!(owner.authentications.get(), expected);
+    if assertion == credentials::Case::Invalid {
+        assert!(authenticated.complete(&work).unwrap().is_none());
+        assert!(matches!(
+            authenticated.common().root()[1].outcome(),
+            structured_cades::credential::Outcome::Authentication(
+                structured_ltv::credential::Authentication::Rejected
+            )
+        ));
+        return;
+    }
+    let credentials = authenticated.complete(&work).unwrap().unwrap();
+    let participants = basic.participants(&credentials, &paths, &query).unwrap();
+    assert_eq!(
+        participants.entries().len(),
+        1 + usize::from(counter) + actors.len() + expected
+    );
+    let crl = parsed.revisions()[signature.defined_revision() + 1]
+        .values()
+        .iter()
+        .find_map(|value| match value {
+            structured_pades::material::Value::Crl(value) => Some(value),
+            _ => None,
+        })
+        .unwrap();
+    let structured_pkix::crl::Authentication::Authenticated(crl) = crl
+        .authenticate(
+            root,
+            structured_pkix::path::EffectiveKey::standing(root.tbs().public_key()),
+            &oracle,
+            &work,
+        )
+        .unwrap()
+    else {
+        panic!("actual complete CRL authentication")
+    };
+    let at = crl.crl().tbs().this_update().instant().into();
+    let evaluation = structured_pkix::crl::Evaluation {
+        now: at,
+        utc: &utc,
+        execution: &work,
+        origin: structured_pkix::crl::SourceOrigin::Cached,
+    };
+    let structured_pkix::crl::CompleteEvidence::Facts(signer_status) =
+        crl.evaluate(leaf, &evaluation).unwrap()
+    else {
+        panic!("actual signer CRL target")
+    };
+    let structured_pkix::crl::CompleteEvidence::Facts(tsa_status) =
+        crl.evaluate(tsa, &evaluation).unwrap()
+    else {
+        panic!("actual TSA CRL target")
+    };
+    let authorities = pki::CrlAuthorities::Complete(pki::CrlAuthority::Anchor);
+    let pki::CrlReadingBinding::Bound(signer_status) = path
+        .bind_crl_reading(
+            0,
+            pki::CrlReading::Complete(&signer_status),
+            authorities,
+            &utc,
+            &work,
+        )
+        .unwrap()
+    else {
+        panic!("actual signer status authority")
+    };
+    let pki::CrlReadingBinding::Bound(tsa_status) = tsa_path
+        .bind_crl_reading(
+            0,
+            pki::CrlReading::Complete(&tsa_status),
+            authorities,
+            &utc,
+            &work,
+        )
+        .unwrap()
+    else {
+        panic!("actual TSA status authority")
+    };
+    let signer_entries = [pki::MemberStatus::CrlReading(&signer_status)];
+    let tsa_entries = [pki::MemberStatus::CrlReading(&tsa_status)];
+    let signer_statuses = path.status_census(at, &signer_entries, &work).unwrap();
+    let tsa_statuses = tsa_path.status_census(at, &tsa_entries, &work).unwrap();
+    let supplied = [
+        pki::AuthorityNode {
+            statuses: &signer_statuses,
+            responders: &[],
+        },
+        pki::AuthorityNode {
+            statuses: &tsa_statuses,
+            responders: &[],
+        },
+    ];
+    let mut roots = vec![&signer_statuses; 1 + usize::from(counter)];
+    roots.extend((0..actors.len()).map(|_| &tsa_statuses));
+    let inputs = participants
+        .close_statuses(&roots, &supplied, &query)
+        .unwrap();
+    let x509 = material
+        .check_participants(&inputs, &paths, &query)
+        .unwrap();
+    assert!(x509.all_x509_requirements_met());
+    let credential_material = structured_pades::material::credentials::check(
+        &basic,
+        &credentials,
+        required.all(),
+        &material,
+        &structured_pades::material::credentials::Scope::whole(),
+        &owner,
+        &query,
+    )
+    .unwrap();
+    let long_term =
+        structured_pades::baseline::long_term(&timed, &x509, &credential_material, &query).unwrap();
+    assert!(long_term.all_material_requirements_met());
+    let archive = actors.len() - 1;
+    let actor = &actors[archive];
+    let prior = required.before_archive(archive, actor, &work).unwrap();
+    let structured_ltv::timestamp::TimestampPathBinding::Bound(prior_paths) =
+        prior.bind_paths(&tsa_paths[..archive], &query).unwrap()
+    else {
+        panic!("the archive's own TSA is not preceding material")
+    };
+    let prior_participants = basic
+        .participants(&credentials, &prior_paths, &query)
+        .unwrap();
+    let mut prior_roots = vec![&signer_statuses; 1 + usize::from(counter)];
+    prior_roots.extend((0..archive).map(|_| &tsa_statuses));
+    let prior_inputs = prior_participants
+        .close_statuses(&prior_roots, &supplied, &query)
+        .unwrap();
+    let coverage = required
+        .material_coverage(archive, actor, &material, &query)
+        .unwrap();
+    let prior_x509 = material
+        .archived_participants(&prior_inputs, &coverage, actor, &query)
+        .unwrap();
+    let prior_credentials = structured_pades::material::credentials::check(
+        &basic,
+        &credentials,
+        &prior,
+        &material,
+        &structured_pades::material::credentials::Scope::Before {
+            coverage: &coverage,
+            actor,
+        },
+        &owner,
+        &query,
+    )
+    .unwrap();
+    let seal =
+        structured_pades::baseline::archive_material(&prior_x509, &prior_credentials, &query)
+            .unwrap();
+    assert!(seal.all_material_covered());
+    let mut reports = vec![None; actors.len()];
+    reports[archive] = Some(&seal);
+    let seals = structured_pades::baseline::seals(&required, &reports, &query).unwrap();
+    let profile = structured_pades::baseline::assess(
+        structured_pades::baseline::Selection::Current,
+        Some(&long_term),
+        &seals,
+        &query,
+    )
+    .unwrap();
+    assert_eq!(profile.ordinal(), Some(archive));
+    assert_eq!(profile.revision(), Some(document.revisions() - 1));
+    assert_eq!(profile.all_profile_requirements_met(), !counter);
+    let reports = vec![None; actors.len()];
+    let seals = structured_pades::baseline::seals(&required, &reports, &query).unwrap();
+    let missing = structured_pades::baseline::assess(
+        structured_pades::baseline::Selection::Current,
+        Some(&long_term),
+        &seals,
+        &query,
+    )
+    .unwrap();
+    assert_eq!(missing.all_long_term_requirements_met(), !counter);
+    assert_eq!(missing.material_covered(), None);
+    assert!(!missing.all_profile_requirements_met());
+    assert_eq!(owner.authentications.get(), expected);
+    assert_eq!(owner.visits.get(), expected * 2);
 }

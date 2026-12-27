@@ -102,7 +102,25 @@ impl<'q, S: RangeSource> RangeReader<'q, S> {
         stamp: Stamp<S::Document, S::Generation>,
         bounds: Span,
     ) -> Result<Self, InputError<S::Error>> {
-        let window = Window::new(source, stamp, bounds, session.query(operation))
+        Self::with_execution(
+            source,
+            session,
+            session.query(operation),
+            domain,
+            stamp,
+            bounds,
+        )
+    }
+
+    pub(crate) fn with_execution(
+        source: &'q S,
+        session: &'q Session,
+        execution: Execution<'q>,
+        domain: Source,
+        stamp: Stamp<S::Document, S::Generation>,
+        bounds: Span,
+    ) -> Result<Self, InputError<S::Error>> {
+        let window = Window::new(source, stamp, bounds, execution)
             .map_err(|error| located(domain, error))?;
         Ok(Self {
             session,

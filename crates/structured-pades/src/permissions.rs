@@ -86,7 +86,7 @@ impl Lock {
         self.location
     }
 
-    fn protects(&self, name: &str, work: &impl Work) -> crate::Result<bool> {
+    pub(crate) fn protects(&self, name: &str, work: &impl Work) -> crate::Result<bool> {
         if self.action == Action::All {
             return Ok(true);
         }

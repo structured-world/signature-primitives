@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.8](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.34.7...structured-jades-v0.34.8) - 2026-12-27
+
+### Added
+
+- *(pkix)* expose the delta CRL base number ([#440](https://github.com/structured-world/signature-primitives/pull/440))
+
 ## [0.34.7](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.34.6...structured-jades-v0.34.7) - 2026-12-27
 
 ### Added

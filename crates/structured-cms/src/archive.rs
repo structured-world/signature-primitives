@@ -16,7 +16,7 @@
 
 use crate::attribute::Attribute;
 use crate::digest::DigestError;
-use crate::signed::{CertificateChoice, SignedData};
+use crate::signed::SignedData;
 use crate::signer::{SignerInfo, required};
 use crate::timestamp::Token;
 use crate::{Error, ErrorCode, Result, oid};
@@ -381,31 +381,8 @@ pub fn check_index<'a, P: AsnDigest<'a>>(
         at,
     };
 
-    let certificate_hashes = hasher.hash_each(
-        message
-            .certificate_choices()
-            .iter()
-            .map(|choice| match choice {
-                CertificateChoice::X509(ordinal) => message.certificates()[*ordinal].as_bytes(),
-                CertificateChoice::Extended(element)
-                | CertificateChoice::AttributeV1(element)
-                | CertificateChoice::AttributeV2(element)
-                | CertificateChoice::Other(element) => element.as_bytes(),
-            }),
-        &execution,
-    )?;
-    let revocation_hashes = hasher.hash_each(
-        message
-            .revocations()
-            .iter()
-            .map(|revocation| revocation.as_bytes()),
-        &execution,
-    )?;
-
-    let attributes = signer
-        .unsigned_attributes()
-        .map_or(&[][..], |set| set.items());
-    let (value_hashes, mut values) = hasher.hash_values(attributes, &execution)?;
+    let (certificate_hashes, revocation_hashes, (value_hashes, mut values)) =
+        hasher.entries(message, signer, &execution)?;
 
     let mut unmatched = execution.vector();
     let certificates = mark(
@@ -475,8 +452,89 @@ fn admit<P>(
     Ok(())
 }
 
+/// Build the exact `ATSHashIndexV3` value for a selected original signer.
+/// The caller supplies the imprint algorithm and its resolved identity.
+pub(crate) fn build_index<'p, P: AsnDigest<'p>>(
+    message: &SignedData<'_>,
+    signer: &SignerInfo<'_>,
+    provider: &'p P,
+    identity: &P::Identity,
+    algorithm: AlgorithmIdentifier<'_>,
+    parent: &Reader<'_>,
+) -> crate::digest::DigestResult<OwnedVec<u8>, P::Error> {
+    use crate::produce::der;
+    let work = parent.execution();
+    let field = "atsHashIndexV3";
+    let at = signer.span().start;
+    let fail = |e| DigestError::Processing(Error::resource(e, field, at));
+    let hasher = Hasher {
+        provider,
+        identity,
+        field,
+        at,
+    };
+    let width = provider.width(identity).ok_or(DigestError::Unstreamable)?;
+    let entry = der::size(width).map_err(fail)?;
+    let attrs = signer.unsigned_attributes().map_or(&[][..], |v| v.items());
+    work.charge_work(attrs.len() as u64).map_err(fail)?;
+    let count = attrs
+        .iter()
+        .try_fold(0, |count, attr| der::add(count, attr.values().len()))
+        .map_err(fail)?;
+    let mut lengths = [
+        message.certificate_choices().len(),
+        message.revocations().len(),
+        count,
+    ];
+    // The imprint identifier can come from BER. Rebuild only this new DER
+    // field, leaving the original signed identifier untouched (§5.5.2).
+    let identifier = [
+        der::Field::bytes(6, algorithm.algorithm().as_bytes()),
+        der::Field::raw(if algorithm.parameters().is_some() {
+            &[5, 0]
+        } else {
+            &[]
+        }),
+    ];
+    let algorithm = der::Field::fields(0x30, &identifier).map_err(fail)?;
+    let mut total = algorithm.total().map_err(fail)?;
+    for len in &mut lengths {
+        *len = entry
+            .checked_mul(*len)
+            .ok_or_else(|| fail(structured_asn1::memory::MemoryError::CapacityOverflow))?;
+        total = der::add(total, der::size(*len).map_err(fail)?).map_err(fail)?;
+    }
+    let mut out = der::reserve(&work, der::size(total).map_err(fail)?).map_err(fail)?;
+    der::header(&mut out, 0x30, total).map_err(fail)?;
+    algorithm.write(&mut out).map_err(fail)?;
+    // Emit directly into the final index. Verification needs a separate
+    // position catalogue, but production never looks up an earlier hash.
+    let append = |out: &mut OwnedVec<u8, _>, parts: &[&[u8]]| {
+        let value = hasher.hash(parts, &work)?;
+        der::header(out, 4, width).map_err(fail)?;
+        out.try_extend_from_slice(value.as_ref()).map_err(fail)
+    };
+    der::header(&mut out, 0x30, lengths[0]).map_err(fail)?;
+    for cert in message.certificate_choices() {
+        append(&mut out, &[cert.bytes(message)])?;
+    }
+    der::header(&mut out, 0x30, lengths[1]).map_err(fail)?;
+    for revocation in message.revocations() {
+        append(&mut out, &[revocation.as_bytes()])?;
+    }
+    der::header(&mut out, 0x30, lengths[2]).map_err(fail)?;
+    for attr in attrs {
+        work.charge_work(1).map_err(fail)?;
+        for value in attr.values() {
+            append(&mut out, &[attr.kind_encoding(), value.as_bytes()])?;
+        }
+    }
+    Ok(out.into_owned())
+}
+
 // The value hashes and, in the same order, each value's position and flag.
 type ValueHashes<O, W> = (OwnedVec<O, W>, OwnedVec<(AttributeValue, bool), W>);
+type Entries<O, W> = (OwnedVec<O, W>, OwnedVec<O, W>, ValueHashes<O, W>);
 
 struct Hasher<'p, 'a, P: Digest<'a>> {
     provider: &'a P,
@@ -486,6 +544,33 @@ struct Hasher<'p, 'a, P: Digest<'a>> {
 }
 
 impl<'a, P: Digest<'a>> Hasher<'_, 'a, P> {
+    fn entries<W: Work>(
+        &self,
+        message: &SignedData<'_>,
+        signer: &SignerInfo<'_>,
+        work: &W,
+    ) -> crate::digest::DigestResult<Entries<P::Output, W>, P::Error> {
+        let certificates = self.hash_each(
+            message
+                .certificate_choices()
+                .iter()
+                .map(|choice| choice.bytes(message)),
+            work,
+        )?;
+        let revocations = self.hash_each(
+            message.revocations().iter().map(|value| value.as_bytes()),
+            work,
+        )?;
+        let attributes = signer
+            .unsigned_attributes()
+            .map_or(&[][..], |set| set.items());
+        Ok((
+            certificates,
+            revocations,
+            self.hash_values(attributes, work)?,
+        ))
+    }
+
     fn hash<W: Work>(
         &self,
         parts: &[&[u8]],

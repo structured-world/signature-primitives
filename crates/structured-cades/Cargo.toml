@@ -29,3 +29,7 @@ sha2 = { version = "0.11.1", default-features = false }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "production"
+harness = false

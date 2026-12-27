@@ -21,6 +21,12 @@ Use a unique nonce for each message under a key. Authenticate the entire
 ciphertext before decrypting it. Use an immutable source across passes or
 keep all output private until the second pass verifies the length and tag.
 
+`aead::record` protects temporary storage with a fresh provider-generated key
+per writer. Keep the completed handle in trusted memory. Each reader verifies
+the identity, position and length of every block before returning plaintext.
+The caller supplies storage callbacks, scratch buffers and policy. A protected
+record does not replace authentication of the original message.
+
 **`no_std + alloc` by default · Rust 1.92+ · No mandatory cryptographic backend or I/O**
 
 ## Install

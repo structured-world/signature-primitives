@@ -28,7 +28,8 @@ use structured_pkix::{
 /// New signature placement. A matching existing empty signature field is
 /// filled in place. Otherwise a new, invisible top-level field is introduced.
 pub struct SignatureOptions<'a> {
-    /// Fully qualified existing field or a new ASCII field name.
+    /// Decoded fully qualified existing field or a new top-level name
+    /// containing only ASCII letters, digits, underscores and hyphens.
     pub field: &'a str,
     /// Explicit UTC PDF date string including the D: prefix.
     pub claimed_time: &'a [u8],
@@ -257,22 +258,18 @@ impl<'s, S: RangeSource> Document<'s, S> {
         date: Option<&[u8]>,
         work: Execution<'q>,
     ) -> Result<Draft<'q, 's, S>, Error<S::Error, P>> {
-        if reserve == 0 {
+        if reserve == 0 || name.is_empty() {
             return Err(Error::Placement);
         }
         work.charge_work(1 + name.len() as u64)?;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
-            return Err(Error::Placement);
-        }
         let revision = self.revisions() - 1;
         let graph = self.graph(revision, &work).await?;
         let fields = self.fields(&graph, &work).await?;
         let existing = fields.get(name, &work)?;
-        if date.is_none() && existing.is_some() || existing.is_none() && name.contains('.') {
+        if date.is_none() && existing.is_some() {
+            return Err(Error::Placement);
+        }
+        if existing.is_none() && !valid_new_name(name) {
             return Err(Error::Placement);
         }
         self.permits(&graph, &fields, name, date.is_none(), &work)
@@ -418,6 +415,13 @@ impl<'s, S: RangeSource> Document<'s, S> {
         }
         Ok(())
     }
+}
+
+// ISO 32000-1 §§7.9.2.2, 12.7.3.2. The index decodes existing
+// names. Only a new top-level name is emitted as a PDF literal.
+fn valid_new_name(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 async fn add_field<'s, S: RangeSource, P>(

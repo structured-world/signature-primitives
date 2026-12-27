@@ -282,6 +282,73 @@ impl structured_pades::range::RangeSource for Changing<'_> {
 }
 
 #[test]
+fn existing_signature_names_use_the_decoded_field_index() {
+    // ISO 32000-1 §§7.9.2.2, 12.7.3.2. Existing text strings are
+    // matched by name, while new literal strings must be safe to emit.
+    let keys = Keys::new();
+    let parser = Parser::der(crypto::memory());
+    let cert = Certificate::read(&parser, &keys.leaf, 0).unwrap();
+    let alg = tlv(48, &tlv(6, crypto::ECDSA));
+    let mut reader = parser.read(&alg, 0).unwrap();
+    let element = reader.next_element().unwrap().unwrap();
+    let signature = algorithm::read(&reader, &element, "signature").unwrap();
+    let signer = || PdfSigner {
+        certificate: &cert,
+        digest: Algorithm::Sha256,
+        signature,
+    };
+    let oracle = crypto::Oracle::new();
+    let session = Session::new(Limits::default(), crypto::memory());
+    let work = session.execution();
+    let bytes = super::support::Pdf::new(&[
+        (1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>"),
+        (2, b"<< /Type /Pages /Count 0 /Kids [] >>"),
+        (3, b"<< /Fields [4 0 R 5 0 R] /SigFlags 3 >>"),
+        (4, b"<< /FT /Sig /T (Signature 1) >>"),
+        (5, b"<< /FT /Sig /T <FEFF7B7E540D> >>"),
+    ])
+    .bytes;
+    let source = Slice::new(
+        &bytes,
+        Snapshot {
+            document: 1u8,
+            generation: 0u8,
+        },
+    );
+    let doc = ready(Document::read(&source, &session, &work)).unwrap();
+    let options = |field| SignatureOptions {
+        field,
+        claimed_time: DATE,
+        reserve: 2048,
+    };
+    for (field, object) in [
+        ("Signature 1", b"4 0 obj".as_slice()),
+        ("\u{7b7e}\u{540d}", b"5 0 obj"),
+    ] {
+        let pending =
+            ready(doc.prepare_signature(options(field), signer(), &oracle, &work)).unwrap();
+        let sig: Signature = keys
+            .key
+            .sign_prehash(&Sha256::digest(pending.signing_input()))
+            .unwrap();
+        let result = pending
+            .finish(&oracle, &reader, sig.to_der().as_bytes())
+            .unwrap();
+        assert!(
+            result
+                .as_bytes()
+                .starts_with(&[b"\n".as_slice(), object].concat())
+        );
+    }
+    for field in ["New)", "Absent field", "New.Name", "\u{7b7e}"] {
+        assert!(matches!(
+            ready(doc.prepare_signature(options(field), signer(), &oracle, &work)),
+            Err(Error::Placement)
+        ));
+    }
+}
+
+#[test]
 fn original_source_and_permissions_gate_signing() {
     // Neither a changed generation nor an exhausted operation may return
     // an increment. A certification signature forbids ordinary approval.

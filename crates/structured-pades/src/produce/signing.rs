@@ -377,6 +377,18 @@ impl<'s, S: RangeSource> Document<'s, S> {
             if !signature.is_document_timestamp() {
                 signed = true;
             }
+            // Both DocMDP and FieldMDP come from the original Reference
+            // array. Without it there is no historical graph to inspect.
+            if crate::model::get(
+                &signature.owner().value.arena,
+                signature.node(),
+                b"Reference",
+                work,
+            )?
+            .is_none()
+            {
+                continue;
+            }
             let original;
             let source = if revision == graph.revision() {
                 graph

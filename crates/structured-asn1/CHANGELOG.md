@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.9](https://github.com/structured-world/signature-primitives/compare/structured-asn1-v0.34.8...structured-asn1-v0.34.9) - 2026-12-27
+
+### Added
+
+- *(cades)* produce and renew CMS signatures ([#447](https://github.com/structured-world/signature-primitives/pull/447))
+
 ## [0.34.8](https://github.com/structured-world/signature-primitives/compare/structured-asn1-v0.34.7...structured-asn1-v0.34.8) - 2026-12-27
 
 ### Added

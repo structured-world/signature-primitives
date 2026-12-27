@@ -417,36 +417,120 @@ pub fn assess<'a, W: Work>(
     policy: Requirements<'a>,
     work: &W,
 ) -> Result<Report<'a, W>, long_term::Error> {
-    // All report slices are borrowed, including explanations and diagnostics.
-    // Only the bounded scalar decisions below are visited.
+    prepare(profile, inputs, evidence.certificate, policy, work)?.finish(evidence)
+}
+
+/// Coordinates for a lookup in the caller's pinned history. The path index
+/// is meaningful only in the indicated catalogue of the original inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lookup {
+    /// Original signing certificate.
+    pub certificate: Object,
+    /// Time for the CA/QC service query.
+    pub not_before: Instant,
+    /// Final time for the QC and QSCD queries, including historical recovery.
+    pub best_signature_time: Instant,
+    /// Selected certification path, if established.
+    pub path: Option<(PathOrigin, usize)>,
+}
+
+/// One completed validation awaiting qualification evidence. The original
+/// work domain remains borrowed through completion, without cloning it.
+pub struct Prepared<'a, 'w, W: Work> {
+    profile: Profile,
+    inputs: &'a Inputs<'a>,
+    requirements: Requirements<'a>,
+    validation: long_term::Report<W>,
+    certificate: Option<Object>,
+    path: Option<(PathOrigin, usize, Chain)>,
+    work: &'w W,
+}
+
+/// Validate once before looking up historical evidence. Supply the original
+/// signing certificate ordinal, or `None` if it could not be identified.
+/// Use the same authenticated history for the lookup and the final evidence.
+///
+/// # Errors
+/// Propagates validation and resource failures before any lookup.
+#[inline]
+pub fn prepare<'a, 'w, W: Work>(
+    profile: Profile,
+    inputs: &'a Inputs<'a>,
+    certificate: Option<Object>,
+    policy: Requirements<'a>,
+    work: &'w W,
+) -> Result<Prepared<'a, 'w, W>, long_term::Error> {
     work.charge_work(64)?;
     let requirements = profile.requirements(policy);
     let validation = long_term::validate(inputs, &requirements, work)?;
-    let mut report = Report {
+    let path = certificate.and_then(|id| selected_path(inputs, &validation, id));
+    Ok(Prepared {
         profile,
         inputs,
-        evidence,
         requirements,
         validation,
-        freshness: Freshness::Missing,
-        age_nanos: None,
-        unsupported_suite: inputs.current.value == Value::Unsupported
-            || !evidence.unsupported_suites.is_empty(),
-        certificate: Step::NotReached,
-        device: Step::NotReached,
-        outcome: Outcome::NotEvaluated(Reason::SigningCertificate),
-    };
-    if let Some(signer) = inputs.current.signer
-        && let Some(certificate) = evidence.certificate
-        && certificate.0 < inputs.object_count
-    {
-        let path = selected_path(inputs, &report.validation, certificate);
-        report.freshness = freshness(&mut report, certificate, path, work)?;
-        report.outcome = evaluate(&mut report, certificate, signer.not_before, path);
-    } else if report.validation.decision.indication() == Indication::TotalFailed {
-        report.outcome = Outcome::NotSuitable(Reason::Validation);
+        certificate,
+        path,
+        work,
+    })
+}
+
+impl<'a, W: Work> Prepared<'a, '_, W> {
+    /// Copy the coordinates without holding a borrow across the lookup.
+    /// No history query is needed for an unidentified signer.
+    #[must_use]
+    #[inline]
+    pub fn lookup(&self) -> Option<Lookup> {
+        let signer = self.inputs.current.signer?;
+        let certificate = self.certificate?;
+        if certificate.0 >= self.inputs.object_count {
+            return None;
+        }
+        Some(Lookup {
+            certificate,
+            not_before: signer.not_before,
+            best_signature_time: self.validation.best_signature_time,
+            path: self.path.map(|(origin, index, _)| (origin, index)),
+        })
     }
-    Ok(report)
+
+    /// Consume the prepared validation. Evidence can be created after
+    /// preparation and need only outlive the returned report.
+    ///
+    /// # Errors
+    /// Propagates resource refusal from the original work domain.
+    #[inline]
+    pub fn finish<'b>(self, evidence: &'b Evidence<'b>) -> Result<Report<'b, W>, long_term::Error>
+    where
+        'a: 'b,
+    {
+        let mut report = Report {
+            profile: self.profile,
+            inputs: self.inputs,
+            evidence,
+            requirements: self.requirements,
+            validation: self.validation,
+            freshness: Freshness::Missing,
+            age_nanos: None,
+            unsupported_suite: self.inputs.current.value == Value::Unsupported
+                || !evidence.unsupported_suites.is_empty(),
+            certificate: Step::NotReached,
+            device: Step::NotReached,
+            outcome: Outcome::NotEvaluated(Reason::SigningCertificate),
+        };
+        if evidence.certificate != self.certificate {
+            report.outcome = Outcome::Indeterminate(Reason::ForeignEvidence);
+        } else if let Some(signer) = self.inputs.current.signer
+            && let Some(certificate) = self.certificate
+            && certificate.0 < self.inputs.object_count
+        {
+            report.freshness = freshness(&mut report, certificate, self.path, self.work)?;
+            report.outcome = evaluate(&mut report, certificate, signer.not_before, self.path);
+        } else if report.validation.decision.indication() == Indication::TotalFailed {
+            report.outcome = Outcome::NotSuitable(Reason::Validation);
+        }
+        Ok(report)
+    }
 }
 
 fn selected_path<W: Work>(

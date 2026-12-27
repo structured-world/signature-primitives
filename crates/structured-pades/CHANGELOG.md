@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.7](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.34.6...structured-pades-v0.34.7) - 2026-12-27
+
+### Added
+
+- *(asn1)* protect temporary records ([#437](https://github.com/structured-world/signature-primitives/pull/437))
+
 ## [0.34.6](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.34.5...structured-pades-v0.34.6) - 2026-12-27
 
 ### Added

@@ -69,10 +69,21 @@ fn signed_pdf_options(
     permission: Option<&str>,
     assertion: credentials::Case,
 ) -> support::Pdf {
+    let reference = permission.map(|permission| format!("/Reference [<< /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /V /1.2 /P {permission} >> >>] ")).unwrap_or_default();
+    signed_pdf_with_reference(root, leaf, key, counter, &reference, assertion)
+}
+
+fn signed_pdf_with_reference(
+    root: &[u8],
+    leaf: &[u8],
+    key: &SigningKey,
+    counter: bool,
+    reference: &str,
+    assertion: credentials::Case,
+) -> support::Pdf {
     // Fixed-width trusted placeholders are filled before hashing. Only the
     // original Contents string is excluded; offsets and xref remain unchanged.
     const CAPACITY: usize = 4096;
-    let reference = permission.map(|permission| format!("/Reference [<< /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /V /1.2 /P {permission} >> >>] ")).unwrap_or_default();
     let dictionary = format!(
         "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /M (D:20260101000000Z) {reference}/ByteRange [0 0000000000 0000000000 0000000000] /Contents <{}> >>",
         "0".repeat(CAPACITY * 2)

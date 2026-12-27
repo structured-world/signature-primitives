@@ -282,6 +282,92 @@ impl structured_pades::range::RangeSource for Changing<'_> {
 }
 
 #[test]
+fn document_timestamps_obey_field_locks_even_under_the_docmdp_exception() {
+    // EN 319 142-1 §5.4.3 exempts the validation update from DocMDP.
+    // ISO 32000-1 §12.8.2 Table 256 still protects the selected field.
+    let keys = Keys::new();
+    let oracle = crypto::Oracle::new();
+    let session = Session::new(Limits::default(), crypto::memory());
+    let work = session.execution();
+    let parser = Parser::der(crypto::memory());
+    let utc = LeapTable::new(0, 2_000_000_000, &[]).unwrap();
+    for (action, allowed) in [
+        ("/Action /All", false),
+        ("/Action /Exclude /Fields [(Other)]", false),
+        ("/Action /Exclude /Fields [(Time1)]", true),
+        ("/Action /Include /Fields [(Other)]", true),
+    ] {
+        let reference = format!(
+            "/Reference [<< /TransformMethod /DocMDP /TransformParams << /Type /TransformParams /V /1.2 /P 1 >> >> << /TransformMethod /FieldMDP /Data 1 0 R /TransformParams << /Type /TransformParams /V /1.2 {action} >> >>] "
+        );
+        let pdf = super::signed_pdf_with_reference(
+            &keys.root,
+            &keys.leaf,
+            &keys.key,
+            false,
+            &reference,
+            super::credentials::Case::Absent,
+        );
+        let source = Slice::new(
+            &pdf.bytes,
+            Snapshot {
+                document: 1u8,
+                generation: 0u8,
+            },
+        );
+        let doc = ready(Document::read(&source, &session, &work)).unwrap();
+        let catalogue = ready(doc.catalogue(&work)).unwrap();
+        let container = ready(doc.container(catalogue.get(0).unwrap(), &work)).unwrap();
+        let (message, parent) = container.read(&work).unwrap();
+        let algorithm = message.signers()[0]
+            .digest_algorithm()
+            .require_identifier()
+            .unwrap();
+        let pending = ready(doc.prepare_timestamp(
+            TimestampOptions {
+                field: "Time1",
+                reserve: 2048,
+                algorithm,
+                nonce: &[1],
+            },
+            &oracle,
+            &parent,
+        ));
+        if !allowed {
+            assert!(matches!(pending, Err(Error::Permission)), "{action}");
+            continue;
+        }
+        let pending = pending.unwrap();
+        let issued = keys.issue(pending.request(), false, false);
+        let response = Response::read(&mut parser.read(&issued, 0).unwrap()).unwrap();
+        let result = pending
+            .finish(&response, keys.tsa_certificate(&response), &utc)
+            .unwrap();
+        let bytes = [pdf.bytes.as_slice(), result.as_bytes()].concat();
+        let source = Slice::new(
+            &bytes,
+            Snapshot {
+                document: 1u8,
+                generation: 1u8,
+            },
+        );
+        let doc = ready(Document::read(&source, &session, &work)).unwrap();
+        let catalogue = ready(doc.catalogue(&work)).unwrap();
+        let original = ready(doc.graph(0, &work)).unwrap();
+        let updated = ready(doc.graph(1, &work)).unwrap();
+        let before = ready(doc.fields(&original, &work)).unwrap();
+        let after = ready(doc.fields(&updated, &work)).unwrap();
+        let outcome =
+            ready(doc.inspect_permissions(catalogue.get(0).unwrap(), &before, &after, &work))
+                .unwrap();
+        assert_eq!(
+            outcome.outcome(),
+            structured_pades::permissions::Outcome::Permitted
+        );
+    }
+}
+
+#[test]
 fn existing_signature_names_use_the_decoded_field_index() {
     // ISO 32000-1 §§7.9.2.2, 12.7.3.2. Existing text strings are
     // matched by name, while new literal strings must be safe to emit.

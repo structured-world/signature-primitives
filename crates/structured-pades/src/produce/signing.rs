@@ -371,15 +371,11 @@ impl<'s, S: RangeSource> Document<'s, S> {
         for i in 0..catalogue.len() {
             work.charge_work(1)?;
             let signature = catalogue.get(i).ok_or(Error::Placement)?;
-            if signature.is_document_timestamp() {
-                continue;
-            }
             let Coverage::Revision(revision) = signature.coverage() else {
                 return Err(Error::Placement);
             };
-            signed = true;
-            if timestamp {
-                continue;
+            if !signature.is_document_timestamp() {
+                signed = true;
             }
             let original;
             let source = if revision == graph.revision() {
@@ -389,10 +385,18 @@ impl<'s, S: RangeSource> Document<'s, S> {
                 &original
             };
             let transforms = self.transforms(signature, source, work).await?;
+            // EN 319 142-1 §5.4.3 exempts document timestamps from DocMDP.
+            // https://www.etsi.org/deliver/etsi_en/319100_319199/31914201/01.02.01_60/en_31914201v010201p.pdf
+            // ISO 32000-1 §12.8.2 Table 256 still applies to the field value.
             if transforms.has_unsupported_transform()
-                || transforms.permission() == Some(Permission::NoChanges)
+                || !timestamp && transforms.permission() == Some(Permission::NoChanges)
             {
                 return Err(Error::Permission);
+            }
+            for lock in transforms.locks() {
+                if lock.protects(name, work)? {
+                    return Err(Error::Permission);
+                }
             }
             if revision != graph.revision()
                 && (transforms.permission().is_some() || !transforms.locks().is_empty())
@@ -403,11 +407,6 @@ impl<'s, S: RangeSource> Document<'s, S> {
                     .await
                     .map_err(Error::Assessment)?;
                 if assessment.outcome() != crate::permissions::Outcome::Permitted {
-                    return Err(Error::Permission);
-                }
-            }
-            for lock in transforms.locks() {
-                if lock.protects(name, work)? {
                     return Err(Error::Permission);
                 }
             }

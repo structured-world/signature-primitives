@@ -26,6 +26,16 @@ pub(crate) fn visit<E>(
     arena: &Arena<Memory>,
     root: NodeId,
     work: &impl Work,
+    finding: impl FnMut(Location) -> Result<(), E>,
+) -> Result<(), VisitError<E>> {
+    visit_with_catalog(arena, root, work, None, finding)
+}
+
+pub(crate) fn visit_with_catalog<E>(
+    arena: &Arena<Memory>,
+    root: NodeId,
+    work: &impl Work,
+    catalog: Option<(u64, u16)>,
     mut finding: impl FnMut(Location) -> Result<(), E>,
 ) -> Result<(), VisitError<E>> {
     // ISO32000-1 Table252 note and Table253 Data: signature values are
@@ -72,7 +82,9 @@ pub(crate) fn visit<E>(
                     let field = arena.fields[ordinal];
                     if field_mdp
                         && named(arena, field.key, b"Data", work).map_err(VisitError::Processing)?
-                        && matches!(arena.nodes[field.value.0].kind, Kind::Reference { .. })
+                        && let Kind::Reference { number, generation } =
+                            arena.nodes[field.value.0].kind
+                        && catalog.is_none_or(|id| id == (number, generation))
                     {
                         continue;
                     }

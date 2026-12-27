@@ -419,6 +419,40 @@ impl<'s, S: RangeSource> Document<'s, S> {
         Ok(output)
     }
 
+    // ISO 32000-1 Tables 252/253: FieldMDP Data identifies the catalog
+    // subject to inspection. Following it as part of the signed field value
+    // would classify every allowed catalog update as a change to that value.
+    // Only skip graph traversal for the same immutable direct signature,
+    // with no indirect dependencies except the unchanged catalog identity.
+    async fn same_field_value<'g>(
+        &self,
+        a: crate::document::GraphObject<'g, 's, S::Document, S::Generation>,
+        b: crate::document::GraphObject<'g, 's, S::Document, S::Generation>,
+        signature: bool,
+        work: &impl Work,
+    ) -> Result<bool, ReadFailure<S::Error>> {
+        let original = a.direct();
+        if signature
+            && original.location() == b.direct().location()
+            && original.kind() == crate::object::Type::Dictionary
+            && a.graph.root().identity() == b.graph.root().identity()
+            && original.owner.faults().is_empty()
+        {
+            match crate::direct::visit_with_catalog(
+                &original.owner.arena,
+                original.node,
+                work,
+                Some(a.graph.root().identity()),
+                |_| Err(()),
+            ) {
+                Ok(()) => return Ok(true),
+                Err(crate::direct::VisitError::Processing(error)) => return Err(error.into()),
+                Err(crate::direct::VisitError::Callback(())) => {}
+            }
+        }
+        self.same_graph_values(a, b, work).await
+    }
+
     async fn locks_preserved<'g>(
         &self,
         before: &Fields<'g, 's, S::Document, S::Generation>,
@@ -432,7 +466,11 @@ impl<'s, S: RangeSource> Document<'s, S> {
             let differs = if let Some(other) = after.get(field.name(), work)? {
                 match (before.value(ordinal, work)?, after.value(other, work)?) {
                     (None, None) => false,
-                    (Some(a), Some(b)) => !self.same_graph_values(a, b, work).await?,
+                    (Some(a), Some(b)) => {
+                        !self
+                            .same_field_value(a, b, field.is_signature(), work)
+                            .await?
+                    }
                     _ => true,
                 }
             } else {

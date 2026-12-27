@@ -20,7 +20,10 @@ registry version or consumer adoption.
 
 `produce::Signer` prepares B-B over attached or detached id-data using
 the CMS producer and an explicit signing time. The caller signs the exact
-`Prepared::signing_input()` and passes the encoded signature to `assemble`.
+`Prepared::signing_input()` and passes the encoded signature to `finish` or
+`finish_into` with the selected provider and signature identifier reader.
+These shared CMS operations verify the returned signature before assembly.
+Use `assemble` only for unchecked encoding.
 Parse the result and select the original signer through `prepare::Preparation`.
 Use `produce::Extension` for the next operation.
 

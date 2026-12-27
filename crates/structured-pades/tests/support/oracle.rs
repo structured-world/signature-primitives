@@ -90,10 +90,14 @@ fn qpdf_and_openssl_verify_original_incremental_pdf_cms_and_timestamp_inputs() {
     ]);
     append_timestamp(&mut pdf, &root, &tsa, &timestamp_key, Some(9));
     append_timestamp(&mut pdf, &root, &tsa, &timestamp_key, Some(9));
+    verify(&pdf.bytes, &root);
+}
+
+pub fn verify(pdf: &[u8], root: &[u8]) {
     let directory = directory();
     eprintln!("independent oracle outputs: {}", directory.display());
     let file = directory.join("signed.pdf");
-    fs::write(&file, &pdf.bytes).unwrap();
+    fs::write(&file, pdf).unwrap();
     succeeds(Command::new("qpdf").arg("--check").arg(&file));
     let root_der = directory.join("root.der");
     let root_pem = directory.join("root.pem");
@@ -106,7 +110,7 @@ fn qpdf_and_openssl_verify_original_incremental_pdf_cms_and_timestamp_inputs() {
             .arg(&root_pem),
     );
     let source = Slice::new(
-        &pdf.bytes,
+        pdf,
         Snapshot {
             document: 1u8,
             generation: 0u8,
@@ -129,7 +133,7 @@ fn qpdf_and_openssl_verify_original_incremental_pdf_cms_and_timestamp_inputs() {
         for span in signature.ranges() {
             let start = usize::try_from(span.start).unwrap();
             let length = usize::try_from(span.length).unwrap();
-            input.extend_from_slice(&pdf.bytes[start..start + length]);
+            input.extend_from_slice(&pdf[start..start + length]);
         }
         fs::write(&data, &input).unwrap();
         succeeds(&mut verification_command(

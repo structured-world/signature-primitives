@@ -57,7 +57,14 @@ impl<S: RangeSource> Document<'_, S> {
         }
         let first = before.value(ordinal, work)?;
         let second = after.value(index, work)?;
-        let same = self.same_optional(first, second, work).await?;
+        let same = match (first, second) {
+            (Some(a), Some(b)) => {
+                self.same_field_value(a, b, field.is_signature(), work)
+                    .await?
+            }
+            (None, None) => true,
+            _ => false,
+        };
         if !same {
             if field.is_signature() {
                 if first.is_some_and(|value| value.direct().kind() != Type::Null) {

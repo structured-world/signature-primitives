@@ -260,12 +260,14 @@ impl From<MemoryError> for Fault {
 pub struct Oracle {
     pub starts: Cell<usize>,
     pub signatures: Cell<usize>,
+    pub raw: bool,
 }
 impl Oracle {
     pub fn new() -> Self {
         Self {
             starts: Cell::new(0),
             signatures: Cell::new(0),
+            raw: false,
         }
     }
 }
@@ -313,7 +315,7 @@ impl AsnDigest<'_> for Oracle {
 }
 impl<'a> SignatureProvider<'a> for Oracle {
     type SignatureIdentity = ();
-    type RawState = ();
+    type RawState = (VerifyingKey, Signature, Sha256);
     fn resolve_signature(
         &'a self,
         id: AlgorithmIdentifier<'a>,
@@ -342,7 +344,11 @@ impl<'a> SignatureProvider<'a> for Oracle {
         if curve.as_bytes() != CURVE {
             return Ok(Resolution::Unsupported);
         }
-        Ok(Resolution::Supported(SignatureMode::Prehashed(())))
+        Ok(Resolution::Supported(if self.raw {
+            SignatureMode::Raw(())
+        } else {
+            SignatureMode::Prehashed(())
+        }))
     }
     fn compare_signature<W: Work>(&self, (): &(), (): &(), work: &W) -> Result<Ordering, Fault> {
         work.charge_work(1)?;
@@ -351,17 +357,37 @@ impl<'a> SignatureProvider<'a> for Oracle {
     fn start_raw<W: Work>(
         &'a self,
         (): &(),
-        _: EffectiveKey<'a>,
-        _: &'a Octets<'a>,
-        _: &W,
+        key: EffectiveKey<'a>,
+        signature: &'a Octets<'a>,
+        work: &W,
+    ) -> Result<Self::RawState, Fault> {
+        work.charge_work(100_000 + signature.len() as u64)?;
+        let public = VerifyingKey::from_sec1_bytes(key.key().key_octets().unwrap()).unwrap();
+        let signature = Signature::from_der(signature.as_one().unwrap()).unwrap();
+        Ok((public, signature, Sha256::new()))
+    }
+    fn update_raw<W: Work>(
+        &self,
+        state: &mut Self::RawState,
+        data: &[u8],
+        work: &W,
     ) -> Result<(), Fault> {
-        Err(Fault::WrongMode)
+        work.charge_work(data.len() as u64)?;
+        state.2.update(data);
+        Ok(())
     }
-    fn update_raw<W: Work>(&self, (): &mut (), _: &[u8], _: &W) -> Result<(), Fault> {
-        Err(Fault::WrongMode)
-    }
-    fn finish_raw<W: Work>(&self, (): (), _: &W) -> Result<SignatureAnswer, Fault> {
-        Err(Fault::WrongMode)
+    fn finish_raw<W: Work>(
+        &self,
+        (public, signature, state): Self::RawState,
+        _: &W,
+    ) -> Result<SignatureAnswer, Fault> {
+        Ok(
+            if public.verify_prehash(&state.finalize(), &signature).is_ok() {
+                SignatureAnswer::Valid
+            } else {
+                SignatureAnswer::Invalid
+            },
+        )
     }
     fn verify_prehashed<W: Work>(
         &'a self,
@@ -371,6 +397,9 @@ impl<'a> SignatureProvider<'a> for Oracle {
         digest: Prehash<'_, '_, Self, ()>,
         work: &W,
     ) -> Result<SignatureAnswer, Fault> {
+        if self.raw {
+            return Err(Fault::WrongMode);
+        }
         work.charge_work(100_000 + signature.len() as u64)?;
         let mut bytes = [0; 72];
         if signature.len() > bytes.len() {

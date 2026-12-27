@@ -1,6 +1,6 @@
 [package]
 name = "structured-pades"
-description = "Original-source PDF signatures and provider-neutral PAdES baseline validation"
+description = "Original-source PDF signatures and provider-neutral PAdES production and validation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -31,3 +31,7 @@ sha2 = { version = "0.11.1", default-features = false }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "production"
+harness = false

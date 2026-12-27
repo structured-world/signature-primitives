@@ -96,6 +96,70 @@ fn check_stream<'a>(
     ));
 }
 
+fn check_responses<'a>(
+    prepared: &structured_cades::produce::Prepared<'_, Memory>,
+    signer: impl Fn() -> Signer<'a>,
+    input: Content<'_>,
+    reader: &structured_asn1::Reader<'_>,
+    key: &p256::ecdsa::SigningKey,
+    sig: &Signature,
+    oracle: &Oracle,
+) -> Vec<u8> {
+    let work = support::memory();
+    // A valid key is insufficient when the response signed another SET.
+    let foreign: Signature = key.sign_prehash(&Sha256::digest(b"other")).unwrap();
+    let mut buffer = [0xab; 2048];
+    assert!(matches!(
+        prepared.finish_into(oracle, reader, foreign.to_der().as_bytes(), &mut buffer),
+        Err(structured_cms::produce::FinishError::Mismatch)
+    ));
+    assert_eq!(buffer, [0xab; 2048]);
+    let output = signer()
+        .prepare(input, oracle, &work)
+        .unwrap()
+        .assemble(sig.to_der().as_bytes())
+        .unwrap();
+    check_buffer(prepared, sig, &output);
+    let checked = prepared
+        .finish(oracle, reader, sig.to_der().as_bytes())
+        .unwrap();
+    assert_eq!(&*checked, &*output);
+    let len = prepared
+        .finish_into(oracle, reader, sig.to_der().as_bytes(), &mut buffer)
+        .unwrap();
+    assert_eq!(&buffer[..len], &*output);
+    // The raw route receives the universal SET directly. It must neither
+    // restart the detached source nor run the provider's prehash path.
+    let mut raw = Oracle::new();
+    raw.raw = true;
+    let raw_prepared = signer().prepare(input, &raw, &work).unwrap();
+    let starts = raw.starts.get();
+    assert!(matches!(
+        raw_prepared.finish(&raw, reader, foreign.to_der().as_bytes()),
+        Err(structured_cms::produce::FinishError::Mismatch)
+    ));
+    let checked = raw_prepared
+        .finish(&raw, reader, sig.to_der().as_bytes())
+        .unwrap();
+    assert_eq!(&*checked, &*output);
+    assert_eq!(starts, raw.starts.get());
+    let foreign_reader = Parser::der(support::memory());
+    assert!(matches!(
+        prepared.finish(
+            oracle,
+            &foreign_reader.read(&[], 0).unwrap(),
+            sig.to_der().as_bytes()
+        ),
+        Err(structured_cms::produce::FinishError::Foreign)
+    ));
+    work.charge_work(work.work_remaining() as u64).unwrap();
+    assert!(matches!(
+        raw_prepared.finish(&raw, reader, sig.to_der().as_bytes()),
+        Err(structured_cms::produce::FinishError::Resource(_))
+    ));
+    output.to_vec()
+}
+
 fn produce(keys: &Keys, attached: bool) -> Vec<u8> {
     let work = support::memory();
     let parser = Parser::der(work.clone());
@@ -133,68 +197,65 @@ fn produce(keys: &Keys, attached: bool) -> Vec<u8> {
     assert_eq!(streamed.signing_input(), prepared.signing_input());
     let bytes = prepared.signing_input().to_vec();
     let sig: Signature = keys.key.sign_prehash(&Sha256::digest(&bytes)).unwrap();
-    let output = signer()
-        .prepare(input, &oracle, &work)
-        .unwrap()
-        .assemble(sig.to_der().as_bytes())
-        .unwrap();
-    check_buffer(&prepared, &sig, &output);
-    let message = SignedData::read(&parser, &output, 0).unwrap();
-    let parent = parser.read(&output, 0).unwrap();
-    let selected = &message.signers()[0];
-    assert_eq!(
-        support::signature_octets(selected.as_bytes()),
-        sig.to_der().as_bytes()
-    );
-    assert!(matches!(
-        streamed.assemble(&[]),
-        Err(structured_cms::produce::AssemblyError::EmptySignature)
-    ));
-    assert_eq!(
-        selected
-            .signed_attributes()
-            .unwrap()
-            .signed_bytes()
-            .unwrap()
-            .concat(),
-        bytes
-    );
-    let prepare::Preparation::Ready(plan) = prepare::resolve(
-        &oracle,
-        selected,
-        EffectiveKey::standing(cert.tbs().public_key()),
-        &parent,
-        Scope::Content(oid::DATA),
-    )
-    .unwrap() else {
-        panic!("signature plan")
-    };
-    let mut plans = work.vector();
-    plans.try_push(plan).unwrap();
-    let mode = if attached {
-        ContentMode::Carried
-    } else {
-        ContentMode::Detached
-    };
-    let batch = DocumentBatch::prepare(&oracle, &message, plans, mode, &parent).unwrap();
-    let checks = if attached {
-        batch.run_carried().unwrap()
-    } else {
-        batch.run_detached(&mut [DATA]).unwrap()
-    };
-    assert!(matches!(
-        checks.checks()[0].signature(),
-        Some(structured_cms::provider::SignatureAnswer::Valid)
-    ));
-    for limited in [
-        MemoryAccount::new(0, 1 << 20),
-        MemoryAccount::new(1 << 20, 0),
-    ] {
-        let work = Memory::new(Arc::new(limited));
-        assert!(signer().prepare(input, &oracle, &work).is_err());
-        assert_eq!(work.used(), 0);
+    let output = check_responses(&prepared, signer, input, &reader, &keys.key, &sig, &oracle);
+    {
+        let message = SignedData::read(&parser, &output, 0).unwrap();
+        let parent = parser.read(&output, 0).unwrap();
+        let selected = &message.signers()[0];
+        assert_eq!(
+            support::signature_octets(selected.as_bytes()),
+            sig.to_der().as_bytes()
+        );
+        assert!(matches!(
+            streamed.assemble(&[]),
+            Err(structured_cms::produce::AssemblyError::EmptySignature)
+        ));
+        assert_eq!(
+            selected
+                .signed_attributes()
+                .unwrap()
+                .signed_bytes()
+                .unwrap()
+                .concat(),
+            bytes
+        );
+        let prepare::Preparation::Ready(plan) = prepare::resolve(
+            &oracle,
+            selected,
+            EffectiveKey::standing(cert.tbs().public_key()),
+            &parent,
+            Scope::Content(oid::DATA),
+        )
+        .unwrap() else {
+            panic!("signature plan")
+        };
+        let mut plans = work.vector();
+        plans.try_push(plan).unwrap();
+        let mode = if attached {
+            ContentMode::Carried
+        } else {
+            ContentMode::Detached
+        };
+        let batch = DocumentBatch::prepare(&oracle, &message, plans, mode, &parent).unwrap();
+        let checks = if attached {
+            batch.run_carried().unwrap()
+        } else {
+            batch.run_detached(&mut [DATA]).unwrap()
+        };
+        assert!(matches!(
+            checks.checks()[0].signature(),
+            Some(structured_cms::provider::SignatureAnswer::Valid)
+        ));
+        for limited in [
+            MemoryAccount::new(0, 1 << 20),
+            MemoryAccount::new(1 << 20, 0),
+        ] {
+            let work = Memory::new(Arc::new(limited));
+            assert!(signer().prepare(input, &oracle, &work).is_err());
+            assert_eq!(work.used(), 0);
+        }
     }
-    output.to_vec()
+    output
 }
 
 // A successful outer OCSP status cannot hide a malformed BasicOCSPResponse.

@@ -65,10 +65,16 @@ impl<E, S> From<MemoryError> for StampError<E, S> {
 /// A verified response is still subject to the caller's trust and time policy.
 pub struct Stamp<'m, 'a, 'p, P: AsnDigest<'p>> {
     target: Augmentation<'m, 'a>,
+    pending: Timestamp<'m, 'a, 'p, P>,
+    index: Option<OwnedVec<u8>>,
+}
+
+/// A pending RFC 3161 request bound to one complete source and provider.
+pub struct Timestamp<'m, 'a, 'p, P: AsnDigest<'p>> {
+    parent: &'m Reader<'a>,
     provider: &'p P,
     imprint: DigestOutput<'p, P>,
     request: OwnedVec<u8>,
-    index: Option<OwnedVec<u8>>,
 }
 
 impl<'m, 'a> Augmentation<'m, 'a> {
@@ -305,6 +311,62 @@ impl<'m, 'a, 'p, P: AsnDigest<'p>> Stamp<'m, 'a, 'p, P> {
         imprint: DigestOutput<'p, P>,
         index: Option<OwnedVec<u8>>,
     ) -> Result<Self, StampError<P::Error, S>> {
+        let pending = Timestamp::new(target.parent, provider, algorithm, nonce, imprint)?;
+        Ok(Self {
+            target,
+            pending,
+            index,
+        })
+    }
+
+    /// Exact DER request to send to the caller-selected TSA.
+    #[must_use]
+    pub fn request(&self) -> &[u8] {
+        self.pending.request()
+    }
+}
+
+impl<'m, 'a, 'p, P: AsnDigest<'p>> Timestamp<'m, 'a, 'p, P> {
+    /// Bind an RFC 3161 request to a completed asynchronous input.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain original errors and source maps on refusal."
+    )]
+    pub async fn prepare<S: crate::stream::AsyncSource>(
+        parent: &'m Reader<'a>,
+        provider: &'p P,
+        algorithm: AlgorithmIdentifier<'a>,
+        nonce: &[u8],
+        source: &mut S,
+    ) -> Result<Self, StampError<P::Error, S::Error>> {
+        if nonce.is_empty() {
+            return Err(StampError::Input);
+        }
+        let work = parent.execution();
+        let identity = resolve(provider, algorithm, parent)?;
+        let imprint = SingleDigest::prepare(provider, identity, &work, FIELD, algorithm.offset())
+            .map_err(StampError::Digest)?
+            .run_async(source, &work)
+            .await
+            .map_err(|e| match e {
+                StreamError::Processing(e) => StampError::Cms(e),
+                StreamError::Callback(e) => StampError::Digest(e),
+                StreamError::Source(e) => StampError::Detached(e),
+            })?;
+        Self::new(parent, provider, algorithm, nonce, imprint)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain original errors and source maps on refusal."
+    )]
+    fn new<S>(
+        parent: &'m Reader<'a>,
+        provider: &'p P,
+        algorithm: AlgorithmIdentifier<'a>,
+        nonce: &[u8],
+        imprint: DigestOutput<'p, P>,
+    ) -> Result<Self, StampError<P::Error, S>> {
         let request = NewRequest {
             algorithm,
             hashed_message: imprint.as_bytes(),
@@ -313,14 +375,13 @@ impl<'m, 'a, 'p, P: AsnDigest<'p>> Stamp<'m, 'a, 'p, P> {
             cert_req: true,
             extensions: &[],
         }
-        .encode_der(target.parent)
+        .encode_der(parent)
         .map_err(StampError::Request)?;
         Ok(Self {
-            target,
+            parent,
             provider,
             imprint,
             request,
-            index,
         })
     }
 
@@ -352,7 +413,7 @@ where
     }
 }
 
-impl<'p, P, E> Stamp<'_, '_, 'p, P>
+impl<P, E> Stamp<'_, '_, '_, P>
 where
     P: for<'scope> crate::provider::SignatureProvider<'scope, Error = E>,
 {
@@ -370,10 +431,93 @@ where
         certificate: &structured_pkix::Certificate<'_>,
         utc: &structured_pkix::temporal::LeapTable<'_>,
     ) -> Result<OwnedVec<u8>, StampError<E>> {
+        let reader = self.pending.verified(response, certificate, utc)?;
+        let token = response.token().ok_or(StampError::Response)?;
+        let original = response.token_element().ok_or(StampError::Response)?;
+        let work = reader.execution();
+        self.attach(token, original, &reader, &work)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain original errors and source maps on refusal."
+    )]
+    fn attach(
+        self,
+        token: &timestamp::Token<'_>,
+        original: &structured_asn1::Element<'_>,
+        reader: &Reader<'_>,
+        work: &structured_asn1::memory::Execution<'_>,
+    ) -> Result<OwnedVec<u8>, StampError<E>> {
+        let attribute = if let Some(index) = self.index {
+            let tsa = Augmentation::new(token.message(), token.signer(), reader)
+                .map_err(StampError::Cms)?;
+            if let Some(set) = token.signer().unsigned_attributes()
+                && set
+                    .unique_in(oid::ATS_HASH_INDEX_V3, reader)
+                    .map_err(StampError::Cms)?
+                    .is_some()
+            {
+                return Err(StampError::Response);
+            }
+            let value =
+                der::attribute(oid::ATS_HASH_INDEX_V3.as_bytes(), Field::raw(&index), work)?;
+            let updated = tsa.append(&value).map_err(StampError::Cms)?;
+            der::attribute(
+                oid::ARCHIVE_TIMESTAMP_V3.as_bytes(),
+                Field::raw(&updated),
+                work,
+            )?
+        } else {
+            der::attribute(
+                oid::SIGNATURE_TIMESTAMP.as_bytes(),
+                Field::raw(original.as_bytes()),
+                work,
+            )?
+        };
+        self.target.append(&attribute).map_err(StampError::Cms)
+    }
+}
+
+impl<'a, 'p, P, E> Timestamp<'_, 'a, 'p, P>
+where
+    P: for<'scope> crate::provider::SignatureProvider<'scope, Error = E>,
+{
+    /// Check the live request and return the original token DER on success.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain original errors and source maps on refusal."
+    )]
+    pub fn check<'r>(
+        &self,
+        response: &Response<'r>,
+        certificate: &structured_pkix::Certificate<'_>,
+        utc: &structured_pkix::temporal::LeapTable<'_>,
+    ) -> Result<&'r [u8], StampError<E>> {
+        self.verified(response, certificate, utc)?;
+        Ok(response
+            .token_element()
+            .ok_or(StampError::Response)?
+            .as_bytes())
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Preserve the complete TSA failure."
+    )]
+    fn verified<'r>(
+        &self,
+        response: &'r Response<'_>,
+        certificate: &structured_pkix::Certificate<'_>,
+        utc: &structured_pkix::temporal::LeapTable<'_>,
+    ) -> Result<Reader<'r>, StampError<E>>
+    where
+        'a: 'r,
+    {
         let token = response.token().ok_or(StampError::Response)?;
         let original = response.token_element().ok_or(StampError::Response)?;
         let reader = response
-            .token_reader_in(self.target.parent)
+            .token_reader_in(self.parent)
             .map_err(StampError::Cms)?
             .ok_or(StampError::Response)?;
         let work = reader.execution();
@@ -381,11 +525,10 @@ where
             return Err(StampError::Response);
         }
         let mut request_reader = self
-            .target
             .parent
             .parser()
             .read_query_in(
-                self.target.parent,
+                self.parent,
                 &self.request,
                 0,
                 structured_asn1::Encoding::Der,
@@ -437,32 +580,6 @@ where
         drop(checked);
         structured_pkix::der::conforms(&reader, original, FIELD).map_err(StampError::Pkix)?;
         work.charge_work(original.as_bytes().len() as u64)?;
-        let attribute = if let Some(index) = self.index {
-            let tsa = Augmentation::new(token.message(), token.signer(), &reader)
-                .map_err(StampError::Cms)?;
-            if let Some(set) = token.signer().unsigned_attributes()
-                && set
-                    .unique_in(oid::ATS_HASH_INDEX_V3, &reader)
-                    .map_err(StampError::Cms)?
-                    .is_some()
-            {
-                return Err(StampError::Response);
-            }
-            let value =
-                der::attribute(oid::ATS_HASH_INDEX_V3.as_bytes(), Field::raw(&index), &work)?;
-            let updated = tsa.append(&value).map_err(StampError::Cms)?;
-            der::attribute(
-                oid::ARCHIVE_TIMESTAMP_V3.as_bytes(),
-                Field::raw(&updated),
-                &work,
-            )?
-        } else {
-            der::attribute(
-                oid::SIGNATURE_TIMESTAMP.as_bytes(),
-                Field::raw(original.as_bytes()),
-                &work,
-            )?
-        };
-        self.target.append(&attribute).map_err(StampError::Cms)
+        Ok(reader)
     }
 }

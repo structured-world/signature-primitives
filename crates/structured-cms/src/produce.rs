@@ -19,9 +19,11 @@ use structured_pkix::{
     AlgorithmIdentifier, Certificate,
     algorithm::digest::{Algorithm, AsnDigest},
 };
+mod checked;
 pub(crate) mod der;
+pub use checked::FinishError;
 mod stamps;
-pub use stamps::{Stamp, StampError};
+pub use stamps::{Stamp, StampError, Timestamp};
 mod augment;
 pub use augment::{Augmentation, Material};
 use der::Field;
@@ -103,11 +105,7 @@ pub enum Content<'a> {
 pub struct Prepared<'a, W: Work> {
     work: W,
     content: Option<&'a [u8]>,
-    cert: &'a [u8],
-    issuer: &'a [u8],
-    serial: &'a [u8],
-    signature: &'a [u8],
-    digest: Algorithm,
+    signer: Signer<'a>,
     attributes: OwnedVec<u8, W>,
 }
 
@@ -144,6 +142,69 @@ fn prepare_source<'a, 'p, P: AsnDigest<'p>, W: Work, S: Source>(
     provider: &'p P,
     work: &W,
 ) -> Result<Prepared<'a, W>, Error<P::Error, S::Error>> {
+    admit(signer, work)?;
+    let identity = provider.identity(signer.digest).ok_or(Error::Unsupported)?;
+    let hash = SingleDigest::prepare(
+        provider,
+        identity,
+        work,
+        FIELD,
+        signer.certificate.span().start,
+    )
+    .map_err(|e| Error::Pass(crate::stream::StreamError::Callback(e)))?
+    .run(source, work)
+    .map_err(Error::Pass)?;
+    complete(signer, content, provider, work, &hash, Profile::Cms)
+}
+
+/// `PAdES` selects its profile before reading the PDF byte ranges.
+pub struct PdfSigner<'a> {
+    /// Original signer certificate.
+    pub certificate: &'a Certificate<'a>,
+    /// Digest for the original content and ESS binding.
+    pub digest: Algorithm,
+    /// Original signature algorithm, including its parameters.
+    pub signature: AlgorithmIdentifier<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Profile {
+    Cms,
+    Pdf,
+}
+
+/// Prepare detached `PAdES` attributes in one asynchronous pass.
+/// The PDF dictionary supplies the claimed time. The CMS carries no
+/// signing-time or additional profile attributes (EN 319 142-1 §6.3).
+pub async fn prepare_pdf<'a, 'p, P: AsnDigest<'p>, W: Work, S: crate::stream::AsyncSource>(
+    signer: PdfSigner<'a>,
+    source: &mut S,
+    provider: &'p P,
+    work: &W,
+) -> Result<Prepared<'a, W>, Error<P::Error, S::Error>> {
+    let signer = Signer {
+        certificate: signer.certificate,
+        digest: signer.digest,
+        signature: signer.signature,
+        signing_time: None,
+    };
+    admit(signer, work)?;
+    let identity = provider.identity(signer.digest).ok_or(Error::Unsupported)?;
+    let hash = SingleDigest::prepare(
+        provider,
+        identity,
+        work,
+        FIELD,
+        signer.certificate.span().start,
+    )
+    .map_err(|e| Error::Pass(crate::stream::StreamError::Callback(e)))?
+    .run_async(source, work)
+    .await
+    .map_err(Error::Pass)?;
+    complete(signer, None, provider, work, &hash, Profile::Pdf)
+}
+
+fn admit<P, S>(signer: Signer<'_>, work: &impl Work) -> Result<(), Error<P, S>> {
     let cert = signer.certificate;
     let signature = signer.signature;
     if signature.encoding() != Encoding::Der {
@@ -163,11 +224,19 @@ fn prepare_source<'a, 'p, P: AsnDigest<'p>, W: Work, S: Source>(
     let serial = cert.tbs().serial().as_bytes();
     cert_work
         .charge_work(issuer.len() as u64 + serial.len() as u64 + cert.as_bytes().len() as u64)?;
-    let identity = provider.identity(signer.digest).ok_or(Error::Unsupported)?;
-    let hash = SingleDigest::prepare(provider, identity, work, FIELD, cert.span().start)
-        .map_err(|e| Error::Pass(crate::stream::StreamError::Callback(e)))?
-        .run(source, work)
-        .map_err(Error::Pass)?;
+    Ok(())
+}
+
+fn complete<'a, 'p, P: AsnDigest<'p>, W: Work, S>(
+    signer: Signer<'a>,
+    content: Option<&'a [u8]>,
+    provider: &'p P,
+    work: &W,
+    hash: &crate::digest::DigestOutput<'p, P>,
+    profile: Profile,
+) -> Result<Prepared<'a, W>, Error<P::Error, S>> {
+    let cert = signer.certificate;
+    let cert_work = cert.execution_in(work);
     if hash.as_bytes().len() != signer.digest.width() {
         return Err(Error::DigestWidth);
     }
@@ -181,20 +250,17 @@ fn prepare_source<'a, 'p, P: AsnDigest<'p>, W: Work, S: Source>(
     }
     let attributes = attributes(
         signer.digest,
-        signature.as_bytes(),
+        signer.signature.as_bytes(),
         hash.as_bytes(),
         cert_hash.as_ref(),
         signer.signing_time,
+        profile,
         work,
     )?;
     Ok(Prepared {
         work: work.clone(),
         content,
-        cert: cert.as_bytes(),
-        issuer,
-        serial,
-        signature: signature.as_bytes(),
-        digest: signer.digest,
+        signer,
         attributes,
     })
 }
@@ -238,6 +304,7 @@ fn attributes<W: Work>(
     content_hash: &[u8],
     cert_hash: &[u8],
     time: Option<SigningTime<'_>>,
+    profile: Profile,
     work: &W,
 ) -> Result<OwnedVec<u8, W>, MemoryError> {
     let content = [Field::bytes(6, oid::DATA.as_bytes())];
@@ -271,11 +338,15 @@ fn attributes<W: Work>(
     let mut items = [
         Field::fields(0x30, &content)?,
         Field::fields(0x30, &message)?,
-        Field::fields(0x30, &protected)?,
         Field::fields(0x30, &ess)?,
+        Field::fields(0x30, &protected)?,
         Field::fields(0x30, &time_parts)?,
     ];
-    let fields = &mut items[..4 + usize::from(time.is_some())];
+    let count = match profile {
+        Profile::Pdf => 3,
+        Profile::Cms => 4 + usize::from(time.is_some()),
+    };
+    let fields = &mut items[..count];
     // X.690 §11.6: DER lengths order numerically. These five distinct
     // attribute OIDs break all ties before the value's first octet.
     for i in 1..fields.len() {
@@ -349,9 +420,13 @@ impl<W: Work> Prepared<'_, W> {
         if signature.is_empty() {
             return Err(AssemblyError::EmptySignature);
         }
-        let identifier = [Field::bytes(6, self.digest.identifier().as_bytes())];
+        let identifier = [Field::bytes(6, self.signer.digest.identifier().as_bytes())];
         let digest = [Field::fields(0x30, &identifier)?];
-        let sid = [Field::raw(self.issuer), Field::bytes(2, self.serial)];
+        let cert = self.signer.certificate;
+        let sid = [
+            Field::raw(cert.tbs().issuer().as_bytes()),
+            Field::bytes(2, cert.tbs().serial().as_bytes()),
+        ];
         let signer = [
             Field::raw(&[2, 1, 1]),
             Field::fields(0x30, &sid)?,
@@ -359,7 +434,7 @@ impl<W: Work> Prepared<'_, W> {
             // RFC 5652 §5.4: only the tag changes between signing and carriage.
             Field::raw(&[0xa0]),
             Field::raw(&self.attributes[1..]),
-            Field::raw(self.signature),
+            Field::raw(self.signer.signature.as_bytes()),
             Field::bytes(4, signature),
         ];
         let signers = [Field::fields(0x30, &signer)?];
@@ -373,7 +448,7 @@ impl<W: Work> Prepared<'_, W> {
             Field::raw(&[2, 1, 1]),
             Field::fields(0x31, &digest)?,
             encap,
-            Field::bytes(0xa0, self.cert),
+            Field::bytes(0xa0, cert.as_bytes()),
             Field::fields(0x31, &signers)?,
         ];
         envelope(&body, emit)

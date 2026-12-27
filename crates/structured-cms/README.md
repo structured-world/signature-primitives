@@ -7,7 +7,13 @@ identifier, a digest and optional signing time. It hashes attached or
 detached id-data and the complete certificate. For a detached stream use
 `prepare_detached`. It reads to EOF once and retains no payload bytes.
 Pass `Prepared::signing_input()` to the external signer. It returns the
-universal DER SET over which the signature is made. `Prepared::assemble`
+universal DER SET over which the signature is made. Use `Prepared::finish`
+or `finish_into` with the selected provider and the original signature
+identifier's reader to verify the response before assembly. The provider
+receives the SET or its prehash, according to its signature mode. A mismatch
+leaves the destination untouched. No detached source is read again. The
+caller associates the response with its request when signing inputs coincide.
+For explicitly unchecked assembly, `Prepared::assemble`
 consumes the result and writes the implicit signed-attributes tag, original
 certificate and any attached content into one accounted output.
 For a reusable, caller-funded buffer use `Prepared::assemble_into`. On a

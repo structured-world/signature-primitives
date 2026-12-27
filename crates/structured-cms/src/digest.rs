@@ -92,6 +92,30 @@ impl<'a, P: Digest<'a>> SingleDigest<'a, P> {
         )?;
         Ok(Finalized::new(self.provider, self.identity, output))
     }
+
+    /// Consume an asynchronous source without a digest catalogue or joining
+    /// its chunks. A suspended pass owns the state until completion or drop.
+    pub async fn run_async<S: stream::AsyncSource, W: Work>(
+        mut self,
+        source: &mut S,
+        execution: &W,
+    ) -> PassResult<DigestOutput<'a, P>, S::Error, P::Error> {
+        let (field, at) = self.location;
+        stream::run_async(
+            source,
+            &mut RelatedSink {
+                provider: self.provider,
+                state: &mut self.state,
+            },
+            execution,
+            field,
+            at,
+        )
+        .await?;
+        let output = finish_single(self.provider, &self.identity, self.state, execution)
+            .map_err(StreamError::Callback)?;
+        Ok(Finalized::new(self.provider, self.identity, output))
+    }
 }
 
 struct Pending<I, S> {
@@ -500,16 +524,22 @@ fn run_single<'a, P: Digest<'a>, S: Source, W: Work>(
         field,
         at,
     )?;
+    finish_single(provider, identity, state, execution).map_err(StreamError::Callback)
+}
+
+fn finish_single<'a, P: Digest<'a>, W: Work>(
+    provider: &'a P,
+    identity: &P::Identity,
+    state: P::State,
+    execution: &W,
+) -> DigestResult<P::Output, P::Error> {
     let output = provider
         .finish(state, execution)
-        .map_err(|error| StreamError::Callback(DigestError::Callback(error)))?;
+        .map_err(DigestError::Callback)?;
     if let Some(expected) = provider.width(identity) {
         let actual = output.as_ref().len();
         if actual != expected {
-            return Err(StreamError::Callback(DigestError::OutputWidth {
-                expected,
-                actual,
-            }));
+            return Err(DigestError::OutputWidth { expected, actual });
         }
     }
     Ok(output)

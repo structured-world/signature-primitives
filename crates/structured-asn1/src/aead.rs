@@ -108,6 +108,13 @@ impl Stream {
 }
 
 #[derive(Clone)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    allow(
+        clippy::large_enum_variant,
+        reason = "RustCrypto's AVX2 Poly1305 state is 576 bytes. Both passes require inline storage without heap allocation."
+    )
+)]
 enum Hash {
     Gcm(ghash::GHash, Zeroizing<aes::Block>),
     Poly(poly1305::Poly1305),

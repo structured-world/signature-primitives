@@ -17,6 +17,8 @@ fn insertion_is_distinct_and_elapsed_seconds_include_it() {
     let after = normal(MIDNIGHT, 0);
     assert!(normal(MIDNIGHT - 1, 999_999_999) < leap);
     assert!(leap < after);
+    assert_eq!(table.elapsed_nanos(before, after), Ok(2 * SECOND));
+    assert_eq!(table.elapsed_nanos(after, leap), Ok(-SECOND));
     assert_eq!(table.shift(before, SECOND), Ok(leap));
     assert_eq!(table.shift(leap, SECOND), Ok(after));
     assert_eq!(table.shift(after, -SECOND), Ok(leap));
@@ -36,6 +38,14 @@ fn deletion_skips_the_missing_second_in_both_directions() {
     // A negative leap removes :59, not :60; POSIX arithmetic cannot do this.
     let entries = [Transition::new(MIDNIGHT, -1)];
     let table = LeapTable::new(MIDNIGHT - 100, MIDNIGHT + 100, &entries).unwrap();
+    assert_eq!(
+        table.elapsed_nanos(normal(MIDNIGHT - 2, 0), normal(MIDNIGHT, 1)),
+        Ok(SECOND + 1)
+    );
+    assert_eq!(
+        table.elapsed_nanos(normal(MIDNIGHT - 1, 0), normal(MIDNIGHT, 0)),
+        Err(Uncertainty::NotInUtc)
+    );
     assert_eq!(
         table.shift(normal(MIDNIGHT - 2, 0), SECOND),
         Ok(normal(MIDNIGHT, 0))

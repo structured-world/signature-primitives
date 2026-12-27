@@ -1,6 +1,9 @@
 //! Release-mode microbenchmarks for common validation operations.
 //! Run with `cargo bench -p structured-ltv --bench pipelines`.
 
+#[path = "../tests/support/qualified.rs"]
+mod fixture;
+
 use sha2::{Digest as _, Sha256};
 use std::{hint::black_box, sync::Arc, time::Instant as Clock};
 use structured_asn1::{
@@ -279,11 +282,103 @@ fn validate_paths(memory: &Memory) {
     }
 }
 
+fn qualified_signatures(memory: &Memory) {
+    use structured_ltv::validation::{
+        long_term::Proof,
+        qualified::{CertificatePurpose, Outcome, Profile, Qualified, assess},
+    };
+    use structured_pkix::temporal::{LeapTable, Transition};
+
+    let profile = Profile::RealTimeRequired;
+    let policy = fixture::POLICY;
+    measure("qualified/Profile::oid", 32_768, || {
+        black_box(black_box(profile).oid());
+    });
+    measure("qualified/Profile::max_freshness_seconds", 32_768, || {
+        black_box(black_box(profile).max_freshness_seconds());
+    });
+    measure("qualified/Profile::requirements", 32_768, || {
+        black_box(black_box(profile).requirements(black_box(policy)));
+    });
+    measure("qualified/Qualified::oid", 32_768, || {
+        black_box(black_box(Qualified::Seal).oid());
+    });
+    let entries = [Transition::new(1_483_228_800, 1)];
+    let utc = LeapTable::new(0, 1_500_000_000, &entries).unwrap();
+    measure("temporal/LeapTable::elapsed_nanos", 32_768, || {
+        black_box(
+            utc.elapsed_nanos(black_box(fixture::BEST), black_box(fixture::NOW))
+                .unwrap(),
+        );
+    });
+    let facts = fixture::facts();
+    let mut inputs = fixture::inputs(&facts);
+    let mut evidence = fixture::evidence(&utc);
+    let proofs = [Proof {
+        object: inputs.signature.value,
+        at: fixture::BEST,
+    }];
+    for (label, profile, expected, historical) in [
+        (
+            "qualified/assess/QES",
+            profile,
+            Some(Qualified::Signature),
+            false,
+        ),
+        (
+            "qualified/assess/QSeal",
+            Profile::RealTimeNotRequired,
+            Some(Qualified::Seal),
+            false,
+        ),
+        (
+            "qualified/assess/long-term",
+            profile,
+            Some(Qualified::Seal),
+            true,
+        ),
+        ("qualified/assess/missing-QC", profile, None, false),
+    ] {
+        match expected {
+            Some(Qualified::Signature) => {}
+            Some(Qualified::Seal) => {
+                evidence.qc.as_mut().unwrap().result =
+                    structured_ltv::validation::qualified::Process::Passed(
+                        CertificatePurpose::Seal,
+                    );
+            }
+            None => evidence.qc = None,
+        }
+        inputs.has_long_term_attributes = historical;
+        inputs.require_long_term_attributes = historical;
+        inputs.initial = if historical { &proofs } else { &[] };
+        let run = || {
+            assess(
+                black_box(profile),
+                black_box(&inputs),
+                black_box(&evidence),
+                black_box(policy),
+                memory,
+            )
+            .unwrap()
+        };
+        let outcome = run().outcome;
+        match expected {
+            Some(kind) => assert_eq!(outcome, Outcome::Suitable(kind)),
+            None => assert!(matches!(outcome, Outcome::Indeterminate(_))),
+        }
+        measure(label, 4096, || {
+            black_box(run());
+        });
+    }
+}
+
 fn main() {
     let memory = Memory::new(Arc::new(MemoryAccount::new(1 << 24, usize::MAX)));
     lengths(&memory);
     crl_access(&memory);
     validate_paths(&memory);
+    qualified_signatures(&memory);
     digest_batches(&memory);
     digest_single(&memory);
 }

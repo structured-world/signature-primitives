@@ -26,7 +26,7 @@ ambiguous syntax and unsupported capabilities are distinct outcomes.
 ## Incremental production
 
 1. Read the original snapshot. Call `Document::prepare_signature` with an
-   empty signature field or a new top-level name, explicit UTC PDF time,
+   empty terminal signature field or a new top-level name, explicit UTC PDF time,
    DER byte reservation and a `produce::PdfSigner`. The two final ranges
    are hashed in order without joining the original file. Sign the returned
    universal SET and call `PendingSignature::finish` with the selected

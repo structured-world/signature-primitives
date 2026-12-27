@@ -278,7 +278,9 @@ impl<'s, S: RangeSource> Document<'s, S> {
         let signature = layout.next()?;
         if let Some(index) = existing {
             let field = &fields.values()[index];
-            if !field.is_signature() || fields.value(index, &work)?.is_some() {
+            // Writing V on a group would also change inheriting children
+            // outside the single field checked against FieldMDP.
+            if !field.terminal || !field.is_signature() || fields.value(index, &work)?.is_some() {
                 return Err(Error::Placement);
             }
             let object = field.object();

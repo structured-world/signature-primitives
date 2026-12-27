@@ -303,9 +303,15 @@ fn existing_signature_names_use_the_decoded_field_index() {
     let bytes = super::support::Pdf::new(&[
         (1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>"),
         (2, b"<< /Type /Pages /Count 0 /Kids [] >>"),
-        (3, b"<< /Fields [4 0 R 5 0 R] /SigFlags 3 >>"),
-        (4, b"<< /FT /Sig /T (Signature 1) >>"),
+        (3, b"<< /Fields [4 0 R 5 0 R 6 0 R] /SigFlags 3 >>"),
+        (4, b"<< /FT /Sig /T (Signature 1) /Kids [8 0 R] >>"),
         (5, b"<< /FT /Sig /T <FEFF7B7E540D> >>"),
+        (6, b"<< /FT /Sig /T (Group) /Kids [7 0 R] >>"),
+        (7, b"<< /Parent 6 0 R /T (Child) >>"),
+        (
+            8,
+            b"<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [0 0 1 1] >>",
+        ),
     ])
     .bytes;
     let source = Slice::new(
@@ -324,6 +330,7 @@ fn existing_signature_names_use_the_decoded_field_index() {
     for (field, object) in [
         ("Signature 1", b"4 0 obj".as_slice()),
         ("\u{7b7e}\u{540d}", b"5 0 obj"),
+        ("Group.Child", b"7 0 obj"),
     ] {
         let pending =
             ready(doc.prepare_signature(options(field), signer(), &oracle, &work)).unwrap();
@@ -340,7 +347,9 @@ fn existing_signature_names_use_the_decoded_field_index() {
                 .starts_with(&[b"\n".as_slice(), object].concat())
         );
     }
-    for field in ["New)", "Absent field", "New.Name", "\u{7b7e}"] {
+    // A group would propagate its V to every child, including locked ones.
+    // A pure widget is not another field and does not prevent signing.
+    for field in ["Group", "New)", "Absent field", "New.Name", "\u{7b7e}"] {
         assert!(matches!(
             ready(doc.prepare_signature(options(field), signer(), &oracle, &work)),
             Err(Error::Placement)

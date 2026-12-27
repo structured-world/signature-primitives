@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.1](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.35.0...structured-cades-v0.35.1) - 2026-12-27
+
+### Added
+
+- *(ltv)* assess qualified signatures and seals ([#453](https://github.com/structured-world/signature-primitives/pull/453))
+
 ## [0.35.0](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.34.9...structured-cades-v0.35.0) - 2026-12-27
 
 ### Added

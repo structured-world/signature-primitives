@@ -69,6 +69,18 @@ under the query that performs it; retained facts are never prepaid work.
   The report and temporary proof store use accounted, fallible memory.
   `validate_past_signature` can also operate on provisional next-token
   proofs within a format's Evidence Record validation.
+- `validation::qualified::assess` applies [ETSI TS 119 172-4 V1.2.1 clause 4](https://www.etsi.org/deliver/etsi_ts/119100_119199/11917204/01.02.01_60/ts_11917204v010201p.pdf)
+  to one signer's established facts. Select the real-time or deferred profile
+  before requesting status information. Supply the authenticated CA/QC service
+  at certificate issuance (NotBefore), the certificate and device results at
+  the final best-signature-time, and the applicable CRL or OCSP evidence.
+  The caller owns trust, the selected regional rules and the presentation of
+  the borrowed reporting facts. Include the `SCOPE` statement, signer identity,
+  signed data, attributes, timing evidence and any warnings in the report.
+  A successful result distinguishes QES from QSeal. An unsupported suite,
+  missing evidence or an inconclusive device result cannot establish either.
+  The status age is signed and includes UTC corrections. Run
+  `cargo bench -p structured-ltv --bench pipelines` to measure the operations.
 - `timestamp` retains a completed CMS token check as `Verified`, with the
   original token, signature, property and `Purpose` (content, signature,
   validation data or archive). It derives complete generation intervals from

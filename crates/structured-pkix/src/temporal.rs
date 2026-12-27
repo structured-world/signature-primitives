@@ -238,6 +238,17 @@ impl<'a> LeapTable<'a> {
         self.transitions
     }
 
+    /// Signed elapsed nanoseconds from `start` to `end`, including UTC
+    /// corrections. A negative result means the end precedes the start.
+    ///
+    /// # Errors
+    /// Either endpoint is outside the table or is not a UTC instant.
+    pub fn elapsed_nanos(&self, start: Instant, end: Instant) -> Result<i128, Uncertainty> {
+        // Even the full i64 seconds domain, scaled by a billion and
+        // extended by i32 corrections, fits in i128.
+        Ok(self.coordinate(end)? - self.coordinate(start)?)
+    }
+
     /// Move by elapsed nanoseconds, including inserted and deleted seconds.
     /// Both endpoints must be covered; since coverage is contiguous, the
     /// whole intervening interval is then covered as well.

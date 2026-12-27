@@ -12,7 +12,8 @@
 //! moment the signature existed, as clause 5.5.4 computes it. Whether each
 //! property held across the whole interval the signature could have been
 //! made in is a separate answer, reported in [`Axes`]. Neither is a legal
-//! verdict, and nothing here says a signature is qualified.
+//! verdict. The separate [applicability process](qualified) combines the
+//! final validation result with qualified certificate and device evidence.
 //!
 //! Evaluation is a pure function of its inputs: the same facts under the same
 //! requirements give the same outcome, and nothing is read from a clock.
@@ -27,6 +28,7 @@ pub mod crypto;
 pub mod indication;
 pub mod long_term;
 pub mod policy;
+pub mod qualified;
 mod recognition;
 mod validate;
 pub use recognition::Recognition;

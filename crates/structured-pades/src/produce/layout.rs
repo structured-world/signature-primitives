@@ -124,7 +124,7 @@ impl<'q, 's, S: RangeSource> Layout<'q, 's, S> {
         self.put(b"\nendobj\n")
     }
 
-    async fn copy<P>(
+    pub async fn copy<P>(
         &mut self,
         location: Location,
         decoded: Option<&[u8]>,

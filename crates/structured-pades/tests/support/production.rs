@@ -8,6 +8,7 @@ use structured_asn1::Parser;
 use structured_asn1::Span;
 use structured_cms::timestamp::{Request, Response};
 use structured_ltv::source::Snapshot;
+use structured_pades::permissions::Action;
 use structured_pades::{
     Limits, Session,
     document::Document,
@@ -278,6 +279,94 @@ impl structured_pades::range::RangeSource for Changing<'_> {
     ) -> Result<usize, structured_pades::range::ReadError<Self::Error>> {
         self.reads.set(self.reads.get() + 1);
         self.original.read_at(offset, output, work).await
+    }
+}
+
+#[test]
+fn original_field_lock_becomes_a_signed_transform() {
+    // ISO 32000-1 Tables 232, 233 and 256. Preserve the actual lock
+    // selection in the signed revision, including indirect name strings.
+    let keys = Keys::new();
+    let parser = Parser::der(crypto::memory());
+    let cert = Certificate::read(&parser, &keys.leaf, 0).unwrap();
+    let alg = tlv(48, &tlv(6, crypto::ECDSA));
+    let mut reader = parser.read(&alg, 0).unwrap();
+    let element = reader.next_element().unwrap().unwrap();
+    let signature = algorithm::read(&reader, &element, "signature").unwrap();
+    let oracle = crypto::Oracle::new();
+    let session = Session::new(Limits::default(), crypto::memory());
+    let work = session.execution();
+    for (lock, action) in [
+        ("<< /Type /SigFieldLock /Action /All >>", Action::All),
+        ("<< /Action /Include /Fields [(Second)] >>", Action::Include),
+        ("<< /Action /Exclude /Fields [7 0 R] >>", Action::Exclude),
+    ] {
+        let bytes = super::support::Pdf::new(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>"),
+            (2, b"<< /Type /Pages /Count 0 /Kids [] >>"),
+            (3, b"<< /Fields [4 0 R 5 0 R 8 0 R] /SigFlags 3 >>"),
+            (4, b"<< /FT /Sig /T (Approval) /Lock 6 0 R >>"),
+            (5, b"<< /FT /Sig /T (Second) >>"),
+            (6, lock.as_bytes()),
+            (7, b"(Second)"),
+            (8, b"<< /FT /Sig /T (Seed) /SV 9 0 R >>"),
+            (9, b"<< /Type /SV /Ff 1 /Filter /Other >>"),
+        ])
+        .bytes;
+        let source = Slice::new(
+            &bytes,
+            Snapshot {
+                document: 1u8,
+                generation: 0u8,
+            },
+        );
+        let doc = ready(Document::read(&source, &session, &work)).unwrap();
+        let signer = || PdfSigner {
+            certificate: &cert,
+            digest: Algorithm::Sha256,
+            signature,
+        };
+        let options = |field| SignatureOptions {
+            field,
+            claimed_time: DATE,
+            reserve: 2048,
+        };
+        assert!(matches!(
+            ready(doc.prepare_signature(options("Seed"), signer(), &oracle, &work)),
+            Err(Error::Unsupported)
+        ));
+        let pending =
+            ready(doc.prepare_signature(options("Approval"), signer(), &oracle, &work)).unwrap();
+        let sig: Signature = keys
+            .key
+            .sign_prehash(&Sha256::digest(pending.signing_input()))
+            .unwrap();
+        let result = pending
+            .finish(&oracle, &reader, sig.to_der().as_bytes())
+            .unwrap();
+        let updated = [bytes.as_slice(), result.as_bytes()].concat();
+        let source = Slice::new(
+            &updated,
+            Snapshot {
+                document: 1u8,
+                generation: 1u8,
+            },
+        );
+        let doc = ready(Document::read(&source, &session, &work)).unwrap();
+        let catalogue = ready(doc.catalogue(&work)).unwrap();
+        let graph = ready(doc.graph(1, &work)).unwrap();
+        let transforms = ready(doc.transforms(catalogue.get(0).unwrap(), &graph, &work)).unwrap();
+        assert_eq!(transforms.locks().len(), 1);
+        assert_eq!(transforms.locks()[0].action(), action);
+        if action != Action::All {
+            assert_eq!(transforms.locks()[0].fields()[0].as_str(), "Second");
+        }
+        let next = ready(doc.prepare_signature(options("Second"), signer(), &oracle, &work));
+        if action == Action::Exclude {
+            assert!(next.is_ok());
+        } else {
+            assert!(matches!(next, Err(Error::Permission)));
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Finalize the append-only layout before any signing or TSA operation.
 use super::{
     Error, PdfSigner, check,
-    layout::{Id, Layout, fixed},
+    layout::{Id, Layout, Object, fixed},
     point,
 };
 use crate::{
@@ -276,30 +276,12 @@ impl<'s, S: RangeSource> Document<'s, S> {
             .await?;
         let mut layout = Layout::new(self, work, graph.root().identity())?;
         let signature = layout.next()?;
-        if let Some(index) = existing {
-            let field = &fields.values()[index];
-            // Writing V on a group would also change inheriting children
-            // outside the single field checked against FieldMDP.
-            if !field.terminal || !field.is_signature() || fields.value(index, &work)?.is_some() {
-                return Err(Error::Placement);
-            }
-            let object = field.object();
-            if object.graph.nodes[object.owner]
-                .reading
-                .as_ref()
-                .is_none_or(|r| r.value.root.0 != object.node.0)
-            {
-                return Err(Error::Unsupported);
-            }
-            layout.start(object.identity())?;
-            layout.dictionary(object, &[b"V"]).await?;
-            layout.put(b" /V ")?;
-            layout.reference(signature)?;
-            layout.put(b" >>")?;
-            layout.end()?;
+        let lock = if let Some(index) = existing {
+            place_existing(&mut layout, &fields, index, signature).await?
         } else {
             add_field(&mut layout, &graph, name, signature).await?;
-        }
+            None
+        };
         layout.start(signature)?;
         if let Some(time) = date {
             layout.put(
@@ -307,6 +289,9 @@ impl<'s, S: RangeSource> Document<'s, S> {
             )?;
             layout.put(time)?;
             layout.put(b")")?;
+            if let Some(lock) = lock {
+                write_lock(&mut layout, lock, graph.root().identity()).await?;
+            }
         } else {
             layout.put(
                 b"<< /Type /DocTimeStamp /Filter /Adobe.PPKLite /SubFilter /ETSI.RFC3161 /V 0",
@@ -428,6 +413,145 @@ impl<'s, S: RangeSource> Document<'s, S> {
         }
         Ok(())
     }
+}
+
+async fn place_existing<'g, 's, S: RangeSource, P>(
+    layout: &mut Layout<'_, 's, S>,
+    fields: &Fields<'g, 's, S::Document, S::Generation>,
+    index: usize,
+    signature: Id,
+) -> Result<Option<Object<'g, 's, S>>, Error<S::Error, P>> {
+    let field = &fields.values()[index];
+    // Writing V on a group would also change inheriting children
+    // outside the single field checked against FieldMDP.
+    let work = layout.work;
+    if !field.terminal || !field.is_signature() || fields.value(index, &work)?.is_some() {
+        return Err(Error::Placement);
+    }
+    let object = field.object();
+    let lock = field_constraints::<S, P>(object, &work)?;
+    if object.graph.nodes[object.owner]
+        .reading
+        .as_ref()
+        .is_none_or(|r| r.value.root.0 != object.node.0)
+    {
+        return Err(Error::Unsupported);
+    }
+    layout.start(object.identity())?;
+    layout.dictionary(object, &[b"V"]).await?;
+    layout.put(b" /V ")?;
+    layout.reference(signature)?;
+    layout.put(b" >>")?;
+    layout.end()?;
+    Ok(lock)
+}
+
+// ISO 32000-1 Tables 232-234. Mandatory seed constraints require a
+// supported signing profile. Never silently discard them.
+fn field_constraints<'g, 's, S: RangeSource, P>(
+    field: Object<'g, 's, S>,
+    work: &impl Work,
+) -> Result<Option<Object<'g, 's, S>>, Error<S::Error, P>> {
+    if let Some(seed) = field.direct().get(b"SV", work)? {
+        if seed.reference().is_none() {
+            return Err(Error::Placement);
+        }
+        let seed = field.get(b"SV", work)?.ok_or(Error::Placement)?;
+        if seed.direct().kind() != crate::object::Type::Dictionary
+            || !seed.direct().owner.faults().is_empty()
+            || seed
+                .get(b"Ff", work)?
+                .map(|v| v.direct().unsigned(work))
+                .transpose()?
+                .unwrap_or(0)
+                != 0
+        {
+            return Err(Error::Unsupported);
+        }
+        if let Some(kind) = seed.get(b"Type", work)?
+            && !kind.direct().name_equals(b"SV", work)?
+        {
+            return Err(Error::Placement);
+        }
+    }
+    let Some(value) = field.direct().get(b"Lock", work)? else {
+        return Ok(None);
+    };
+    if value.reference().is_none() {
+        return Err(Error::Placement);
+    }
+    let lock = field.get(b"Lock", work)?.ok_or(Error::Placement)?;
+    if lock.direct().kind() != crate::object::Type::Dictionary
+        || !lock.direct().owner.faults().is_empty()
+    {
+        return Err(Error::Placement);
+    }
+    if let Some(kind) = lock.get(b"Type", work)?
+        && !kind.direct().name_equals(b"SigFieldLock", work)?
+    {
+        return Err(Error::Placement);
+    }
+    if lock.get(b"P", work)?.is_some() {
+        return Err(Error::Unsupported);
+    }
+    Ok(Some(lock))
+}
+
+// ISO 32000-1 §12.8.2.4, Tables 233 and 256. Emit direct transform
+// parameters and the original catalog reference before fixing ByteRange.
+// https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf
+async fn write_lock<'s, S: RangeSource, P>(
+    layout: &mut Layout<'_, 's, S>,
+    lock: Object<'_, 's, S>,
+    root: Id,
+) -> Result<(), Error<S::Error, P>> {
+    let work = layout.work;
+    let action = lock
+        .get(b"Action", &work)?
+        .ok_or(Error::Placement)?
+        .direct();
+    let fields = lock.get(b"Fields", &work)?;
+    layout.put(b" /Reference [<< /Type /SigRef /TransformMethod /FieldMDP /Data ")?;
+    layout.reference(root)?;
+    layout.put(b" /TransformParams << /Type /TransformParams /V /1.2 /Action ")?;
+    if action.name_equals(b"All", &work)? {
+        layout.put(b"/All")?;
+    } else {
+        if action.name_equals(b"Include", &work)? {
+            layout.put(b"/Include")?;
+        } else if action.name_equals(b"Exclude", &work)? {
+            layout.put(b"/Exclude")?;
+        } else {
+            return Err(Error::Placement);
+        }
+        let fields = fields.ok_or(Error::Placement)?;
+        if fields.direct().kind() != crate::object::Type::Array {
+            return Err(Error::Placement);
+        }
+        layout.put(b" /Fields [")?;
+        for item in fields.members(&work).ok_or(Error::Placement)? {
+            let item = item?.resolved(&work)?.ok_or(Error::Placement)?;
+            let node = item.direct();
+            if node.kind() != crate::object::Type::String {
+                return Err(Error::Placement);
+            }
+            let reading = item.graph.nodes[item.owner]
+                .reading
+                .as_ref()
+                .ok_or(Error::Placement)?;
+            let decoded = item.graph.decoded(item.owner);
+            let bytes = layout
+                .doc
+                .string_in(reading, decoded, item.node, usize::MAX, &work)
+                .await?;
+            crate::text::read(&bytes, node.location(), &work)?;
+            layout.copy(node.location(), decoded).await?;
+            layout.put(b" ")?;
+        }
+        layout.put(b"]")?;
+    }
+    layout.put(b" >> >>]")?;
+    Ok(())
 }
 
 // ISO 32000-1 §§7.9.2.2, 12.7.3.2. The index decodes existing

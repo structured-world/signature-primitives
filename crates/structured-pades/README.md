@@ -32,7 +32,9 @@ ambiguous syntax and unsupported capabilities are distinct outcomes.
    universal SET and call `PendingSignature::finish` with the selected
    provider and original signature algorithm reader. The detached CMS
    contains one signer and the ESS certificate binding. The claimed time
-   belongs in PDF /M.
+   belongs in PDF /M. An existing field's Lock selection becomes a signed
+   FieldMDP transform. Mandatory seed constraints outside this profile
+   return an unsupported capability error.
 2. Append only `Increment::as_bytes()` if the original snapshot still equals
    `Increment::base()`. Reopen the result under a fresh generation. A short
    reservation requires a new preparation and signature because the ranges

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.34.9...structured-pades-v0.35.0) - 2026-12-27
+
+### Added
+
+- *(pades)* sign and renew PDF revisions ([#450](https://github.com/structured-world/signature-primitives/pull/450))
+
 ## [0.34.9](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.34.8...structured-pades-v0.34.9) - 2026-12-27
 
 ### Added

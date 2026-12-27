@@ -281,11 +281,10 @@ fn check_signing_time(attributes: &Attributes<'_>, parent: &Reader<'_>) -> Resul
     // https://www.rfc-editor.org/rfc/rfc5652#section-11.3
     let valid = if value.tag() == Tag::primitive(universal::UTC_TIME) {
         value.contents().len() == 13
-    } else if value.tag() == Tag::primitive(universal::GENERALIZED_TIME) {
-        value.contents().len() == 15
-            && !(value.contents()[..4] >= b"1950"[..] && value.contents()[..4] <= b"2049"[..])
     } else {
-        false
+        value.tag() == Tag::primitive(universal::GENERALIZED_TIME)
+            && value.contents().len() == 15
+            && !(value.contents()[..4] >= b"1950"[..] && value.contents()[..4] <= b"2049"[..])
     };
     if !valid {
         return Err(Error::schema(

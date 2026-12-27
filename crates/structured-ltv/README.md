@@ -81,6 +81,14 @@ under the query that performs it; retained facts are never prepaid work.
   missing evidence or an inconclusive device result cannot establish either.
   The status age is signed and includes UTC corrections. Run
   `cargo bench -p structured-ltv --bench pipelines` to measure the operations.
+  When the history lookup depends on the validation result, call
+  `qualified::prepare` with the original certificate ordinal. Use
+  `Prepared::lookup` to select the service, QC and QSCD evidence from the
+  same authenticated history. The returned coordinates distinguish current
+  paths from historical candidates. If the signer is unknown, skip the
+  lookup. `Prepared::finish` consumes the prepared result and borrows the
+  evidence for the report. Both entry points run validation once and use
+  the same work budget.
 - `timestamp` retains a completed CMS token check as `Verified`, with the
   original token, signature, property and `Purpose` (content, signature,
   validation data or archive). It derives complete generation intervals from

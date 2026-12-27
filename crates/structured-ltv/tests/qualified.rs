@@ -328,6 +328,40 @@ fn signature_validation_and_unsupported_suites_keep_their_reasons() {
     );
 }
 
+fn select_history<'a>(
+    table: &'a LeapTable<'a>,
+    query: Lookup,
+    history: &[(PathOrigin, Instant, CertificatePurpose)],
+) -> Evidence<'a> {
+    let (origin, path) = query.path.unwrap();
+    let (_, time, purpose) = history
+        .iter()
+        .copied()
+        .find(|(domain, at, _)| *domain == origin && *at == query.best_signature_time)
+        .unwrap();
+    let mut e = evidence(table);
+    e.qc = Some(At {
+        certificate: query.certificate,
+        time,
+        result: Process::Passed(purpose),
+    });
+    e.qscd = Some(At {
+        certificate: query.certificate,
+        time,
+        result: Process::Passed(Device::Qualified),
+    });
+    e.service = Some(At {
+        certificate: query.certificate,
+        time: query.not_before,
+        result: Process::Passed(Service {
+            identity: Object(2),
+            origin,
+            path,
+        }),
+    });
+    e
+}
+
 #[test]
 fn historical_recovery_uses_the_final_proof_and_candidate() {
     // The signer has expired today. Historical PoE moves the best time
@@ -388,13 +422,36 @@ fn historical_recovery_uses_the_final_proof_and_candidate() {
     input.signature.validity = validity;
     input.signature.candidates = &paths;
     input.signature.revocations = &revocations;
-    let mut e = evidence(&table);
-    e.service.as_mut().unwrap().result = Process::Passed(Service {
-        identity: Object(2),
-        origin: PathOrigin::Historical,
-        path: 0,
-    });
-    let result = run(Profile::RealTimeNotRequired, &input, &e);
+    // Both catalogues have path zero. Only the historical service and
+    // the earlier qualification record can establish the signature.
+    let profile = Profile::RealTimeNotRequired;
+    let history = [
+        (PathOrigin::Current, NOW, CertificatePurpose::NotQualified),
+        (PathOrigin::Historical, BEST, CertificatePurpose::Signature),
+    ];
+    let account = || Memory::new(Arc::new(MemoryAccount::new(1 << 20, 1_000_000)));
+    let baseline = account();
+    let direct = long_term::validate(&input, &profile.requirements(POLICY), &baseline).unwrap();
+    assert_eq!(direct.decision, long_term::Decision::Passed);
+    let work = account();
+    let prepared = prepare(profile, &input, Some(CERT), POLICY, &work).unwrap();
+    let query = prepared.lookup().unwrap();
+    assert_eq!(work.work_used(), baseline.work_used() + 64);
+    assert_eq!(query.certificate, CERT);
+    assert_eq!(query.not_before, ISSUANCE);
+    let mut e = select_history(&table, query, &history);
+
+    let result = prepared.finish(&e).unwrap();
+    let single = account();
+    let expected = assess(profile, &input, &e, POLICY, &single).unwrap();
+    assert_eq!(work.work_used(), single.work_used());
+    assert_eq!(result.validation.decision, expected.validation.decision);
+    assert_eq!(result.outcome, expected.outcome);
+    assert_eq!(result.certificate, expected.certificate);
+    assert_eq!(result.device, expected.device);
+    assert_eq!(result.freshness, expected.freshness);
+    assert_eq!(result.age_nanos, expected.age_nanos);
+    assert_eq!(query.path, Some((PathOrigin::Historical, 0)));
     assert_eq!(result.validation.best_signature_time, BEST);
     assert_eq!(
         result.validation.current.indication,
@@ -422,6 +479,12 @@ fn budget_refusal_never_returns_a_partial_report() {
     assert_eq!(work.used(), 0);
     assert_eq!(report.outcome, Outcome::Suitable(Qualified::Signature));
     let exact = work.work_used();
+    let short = memory(exact - 1);
+    let prepared = prepare(profile, &input, Some(CERT), POLICY, &short).unwrap();
+    assert!(matches!(
+        prepared.finish(&e),
+        Err(long_term::Error::Resource(MemoryError::WorkExceeded))
+    ));
     assert!(assess(profile, &input, &e, POLICY, &memory(exact)).is_ok());
     for units in [0, exact - 1] {
         assert!(matches!(
@@ -429,6 +492,74 @@ fn budget_refusal_never_returns_a_partial_report() {
             Err(long_term::Error::Resource(MemoryError::WorkExceeded))
         ));
     }
+}
+
+#[test]
+fn lookup_preserves_absence_and_rejects_rebinding() {
+    // An unknown signer has no lookup coordinates. An identified signer
+    // with no path must not inherit index zero from another catalogue.
+    let table = LeapTable::new(0, 300_000, &[]).unwrap();
+    let facts = facts();
+    let input = inputs(&facts);
+    let profile = Profile::RealTimeRequired;
+    let work = memory(1_000_000);
+    let e = evidence(&table);
+    for certificate in [None, Some(Object(usize::MAX))] {
+        let prepared = prepare(profile, &input, certificate, POLICY, &work).unwrap();
+        assert_eq!(prepared.lookup(), None);
+        assert_eq!(
+            prepared.finish(&e).unwrap().outcome,
+            Outcome::Indeterminate(Reason::ForeignEvidence)
+        );
+    }
+    let prepared = prepare(profile, &input, Some(Object(2)), POLICY, &work).unwrap();
+    let result = prepared.finish(&e).unwrap();
+    assert_eq!(
+        result.outcome,
+        Outcome::Indeterminate(Reason::ForeignEvidence)
+    );
+    assert_eq!(result.device, Step::NotReached);
+    let mut absent = facts;
+    absent.signer = None;
+    let no_signer = inputs(&absent);
+    assert_eq!(
+        prepare(profile, &no_signer, Some(CERT), POLICY, &work)
+            .unwrap()
+            .lookup(),
+        None
+    );
+    absent.signer = facts.signer;
+    absent.paths = &[];
+    let no_path = inputs(&absent);
+    let prepared = prepare(profile, &no_path, Some(CERT), POLICY, &work).unwrap();
+    assert_eq!(prepared.lookup().unwrap().path, None);
+    assert!(!matches!(
+        prepared.finish(&e).unwrap().outcome,
+        Outcome::Suitable(_)
+    ));
+}
+
+#[test]
+fn fresh_evidence_and_early_stops_use_the_same_work() {
+    // The local evidence outlives only the result. A failed QC stops
+    // before QSCD and costs exactly as much as the one-call entry point.
+    let facts = facts();
+    let input = inputs(&facts);
+    let profile = Profile::RealTimeRequired;
+    let work = memory(1_000_000);
+    let prepared = prepare(profile, &input, Some(CERT), POLICY, &work).unwrap();
+    let query = prepared.lookup().unwrap();
+    assert_eq!(query.path, Some((PathOrigin::Current, 0)));
+    let table = LeapTable::new(0, 300_000, &[]).unwrap();
+    let mut e = evidence(&table);
+    e.qc = None;
+    let result = prepared.finish(&e).unwrap();
+    let single = memory(1_000_000);
+    let expected = assess(profile, &input, &e, POLICY, &single).unwrap();
+    assert_eq!(result.outcome, expected.outcome);
+    assert_eq!(result.device, Step::NotReached);
+    assert_eq!(work.work_used(), single.work_used());
+    assert_eq!(work.used(), 0);
 }
 
 #[test]

@@ -26,15 +26,27 @@ use structured_ltv::{
 use structured_pkix::{crl::CertificateList, temporal::Instant};
 
 fn measure(label: &str, iterations: u32, mut operation: impl FnMut()) {
+    measure_with_setup(label, iterations, || (), |()| operation());
+}
+
+// Prepare consumed inputs outside the timed interval, once per batch.
+fn measure_with_setup<T>(
+    label: &str,
+    iterations: u32,
+    mut setup: impl FnMut() -> T,
+    mut operation: impl FnMut(&mut T),
+) {
     const SAMPLES: usize = 61;
+    let mut warmup = setup();
     for _ in 0..iterations {
-        operation();
+        operation(&mut warmup);
     }
     let mut samples = [0.0; SAMPLES];
     for sample in &mut samples {
+        let mut batch = setup();
         let start = Clock::now();
         for _ in 0..iterations {
-            operation();
+            operation(&mut batch);
         }
         *sample = start.elapsed().as_secs_f64() * 1e9 / f64::from(iterations);
     }
@@ -282,6 +294,50 @@ fn validate_paths(memory: &Memory) {
     }
 }
 
+fn measure_prepared(
+    memory: &Memory,
+    inputs: &structured_ltv::validation::long_term::Inputs<'_>,
+    evidence: &structured_ltv::validation::qualified::Evidence<'_>,
+) {
+    use structured_ltv::validation::qualified::{Profile, prepare};
+    let profile = Profile::RealTimeRequired;
+    let policy = fixture::POLICY;
+    let start = || {
+        prepare(
+            black_box(profile),
+            black_box(inputs),
+            black_box(evidence.certificate),
+            black_box(policy),
+            memory,
+        )
+        .unwrap()
+    };
+    measure("qualified/prepare", 4096, || {
+        black_box(start());
+    });
+    let prepared = start();
+    measure("qualified/Prepared::lookup", 32_768, || {
+        black_box(black_box(&prepared).lookup());
+    });
+    measure_with_setup(
+        "qualified/Prepared::finish",
+        4096,
+        || (0..4096).map(|_| start()).collect::<Vec<_>>().into_iter(),
+        |batch| {
+            black_box(
+                black_box(batch.next().unwrap())
+                    .finish(black_box(evidence))
+                    .unwrap(),
+            );
+        },
+    );
+    measure("qualified/prepare-lookup-finish", 4096, || {
+        let prepared = start();
+        black_box(prepared.lookup());
+        black_box(prepared.finish(black_box(evidence)).unwrap());
+    });
+}
+
 fn qualified_signatures(memory: &Memory) {
     use structured_ltv::validation::{
         long_term::Proof,
@@ -314,6 +370,7 @@ fn qualified_signatures(memory: &Memory) {
     let facts = fixture::facts();
     let mut inputs = fixture::inputs(&facts);
     let mut evidence = fixture::evidence(&utc);
+    measure_prepared(memory, &inputs, &evidence);
     let proofs = [Proof {
         object: inputs.signature.value,
         at: fixture::BEST,

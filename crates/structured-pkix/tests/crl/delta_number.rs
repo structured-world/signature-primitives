@@ -47,6 +47,93 @@ fn with_deltas(
     visit([left, right], parsers, &execution);
 }
 
+// Preserve the original sign octet and refuse unbudgeted reads even on absence.
+#[test]
+fn base_number_preserves_wire_value_and_budgets() {
+    let wide = [
+        0, 0x80, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    ];
+    for minimum in [None, Some(&[0][..]), Some(&wide[..])] {
+        let bytes = crl(&tbs(Some(1), &crl_metadata(Some(&[1]), minimum, false)));
+        let source = memory(65536, 1_000_000);
+        let parser = Parser::new(
+            Encoding::Der,
+            Limits {
+                max_work: 100_000,
+                ..Limits::default()
+            },
+            source.clone(),
+        );
+        let list = CertificateList::read(&parser, &bytes, 500).unwrap();
+        let current = memory(0, 1000);
+        let value = list.tbs().base_number(&current).unwrap();
+        assert_eq!(
+            value.map(structured_asn1::value::Integer::as_bytes),
+            minimum
+        );
+        assert!(current.work_used() > 0);
+        assert!(
+            list.tbs()
+                .base_number(&memory(0, 0))
+                .unwrap_err()
+                .is_resource()
+        );
+        let scope = parser.execution_in(&source);
+        scope.charge_work(scope.work_remaining() as u64).unwrap();
+        assert!(list.tbs().base_number(&current).unwrap_err().is_resource());
+    }
+}
+
+// The bound minimum differs from both CRL numbers and survives exhausted Work.
+#[test]
+fn bound_base_number_is_the_original_minimum() {
+    let work = memory(256 * 1024, 1_000_000);
+    let parser = Parser::der(work.clone());
+    let issuer_bytes = certificate(false, None, 7);
+    let issuer = structured_pkix::Certificate::read(&parser, &issuer_bytes, 100).unwrap();
+    let base_bytes = crl(&tbs(Some(1), &crl_metadata(Some(&[5]), None, false)));
+    let delta_bytes = crl(&tbs(Some(1), &crl_metadata(Some(&[6]), Some(&[4]), false)));
+    let base = CertificateList::read(&parser, &base_bytes, 500).unwrap();
+    let delta = CertificateList::read(&parser, &delta_bytes, 1000).unwrap();
+    let original = delta.tbs().base_number(&work).unwrap().unwrap();
+    let base = authenticated(&base, &issuer, &work);
+    let delta = authenticated(&delta, &issuer, &work);
+    let DeltaBinding::Bound(pair) = base.bind_delta(&delta, &work).unwrap() else {
+        panic!("fixture must bind")
+    };
+    work.charge_work(work.work_remaining() as u64).unwrap();
+    assert_eq!(pair.base_number().as_bytes(), &[4]);
+    assert_eq!(
+        pair.base_number().as_bytes().as_ptr(),
+        original.as_bytes().as_ptr()
+    );
+}
+
+// The same malformed indicator must produce the same located error as binding.
+#[test]
+fn base_number_rejects_malformed_indicators() {
+    let work = memory(256 * 1024, 1_000_000);
+    let parser = Parser::der(work.clone());
+    let issuer_bytes = certificate(false, None, 7);
+    let issuer = structured_pkix::Certificate::read(&parser, &issuer_bytes, 100).unwrap();
+    let base_bytes = crl(&tbs(Some(1), &crl_metadata(Some(&[0]), None, false)));
+    let base = CertificateList::read(&parser, &base_bytes, 500).unwrap();
+    let base = authenticated(&base, &issuer, &work);
+    for raw in [&[2, 1, 0xff][..], &[2, 0], &[4, 1, 1], &[2, 1, 0, 5, 0]] {
+        let mut ext = vec![6, 3, 0x55, 0x1d, 0x1b, 1, 1, 0xff];
+        ext.extend(tlv(4, raw));
+        let bytes = crl(&tbs(Some(1), &tlv(0xa0, &tlv(48, &tlv(48, &ext)))));
+        let list = CertificateList::read(&parser, &bytes, 1000).unwrap();
+        let delta = authenticated(&list, &issuer, &work);
+        let error = list.tbs().base_number(&work).unwrap_err();
+        let binding = base.bind_delta(&delta, &work).unwrap_err();
+        assert_eq!(
+            (error.code(), error.field(), error.offset()),
+            (binding.code(), binding.field(), binding.offset())
+        );
+    }
+}
+
 #[test]
 fn delta_number_order_is_numeric_without_machine_width_narrowing() {
     // DER sign padding and large common prefixes must not change numeric order.

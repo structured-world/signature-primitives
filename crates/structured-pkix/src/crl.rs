@@ -274,6 +274,18 @@ impl<'a> TbsCertList<'a> {
             .transpose()
     }
 
+    /// Read the delta indicator's minimum complete CRL number (RFC 5280 §5.2.4).
+    /// <https://www.rfc-editor.org/rfc/rfc5280#section-5.2.4>
+    ///
+    /// Absence of the indicator returns `None`. This checks the original
+    /// nonnegative INTEGER under source and current Work. Issuer, scope,
+    /// criticality and applicability are separate binding checks.
+    pub fn base_number<W: Work>(&self, work: &W) -> Result<Option<Integer<'a>>> {
+        self.delta_indicator(work)?
+            .map(|extension| delta::number(extension, work))
+            .transpose()
+    }
+
     fn indexed_extension<W: Work>(
         &self,
         slot: Option<NonZeroUsize>,

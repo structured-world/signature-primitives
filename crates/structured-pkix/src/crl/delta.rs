@@ -119,6 +119,7 @@ pub struct BoundDelta<'b, 'r, 'a> {
     base: &'b Authenticated<'r, 'a>,
     delta: &'b Authenticated<'r, 'a>,
     delta_number: Integer<'a>,
+    minimum: Integer<'a>,
 }
 
 /// Source of an entry in combined evidence; original ranges remain untouched.
@@ -170,6 +171,13 @@ pub enum CombinedEntry<'r, 'a> {
 }
 
 impl<'b, 'r, 'a> BoundDelta<'b, 'r, 'a> {
+    /// The validated `BaseCRLNumber` from the delta indicator, without rereading
+    /// the extension. The selected complete CRL may have a larger number.
+    #[must_use]
+    pub fn base_number(self) -> Integer<'a> {
+        self.minimum
+    }
+
     /// Compare the already validated delta CRL numbers without rereading them.
     /// Numeric order establishes supersession only within the same issuer and
     /// scope (RFC 5280 §5.2.3); applicability and selection remain with the caller.
@@ -431,6 +439,7 @@ impl<'r, 'a> Authenticated<'r, 'a> {
             base: self,
             delta,
             delta_number,
+            minimum,
         }))
     }
 }

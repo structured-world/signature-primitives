@@ -62,16 +62,17 @@ polling process. The next release PR is prepared only after publication finishes
 
 ```toml
 [dependencies]
-structured-asn1 = "0.23"
-structured-pkix = "0.23"   # certificates, paths, CRL, OCSP
-structured-cms = "0.23"    # CMS signatures, RFC 3161 timestamps, ERS
-structured-ltv = "0.23"    # long-term validation
-structured-xades = "0.23"  # XAdES
-structured-cades = "0.23"  # CAdES
-structured-pades = "0.23"  # PDF signatures and PAdES
-structured-asic = "0.23"   # ASiC containers
-structured-dstu4145 = "0.23" # optional Ukrainian verification backend
-structured-base64 = "0.23" # core-only streaming Base64 and strict base64url
+structured-asn1 = "0.34"
+structured-pkix = "0.34"   # certificates, paths, CRL, OCSP
+structured-cms = "0.34"    # CMS signatures, RFC 3161 timestamps, ERS
+structured-ltv = "0.34"    # long-term validation
+structured-xades = "0.34"  # XAdES
+structured-cades = "0.34"  # CAdES
+structured-pades = "0.34"  # PDF signatures and PAdES
+structured-asic = "0.34"   # ASiC containers
+structured-dstu4145 = "0.34" # optional Ukrainian verification backend
+structured-base64 = "0.34" # core-only streaming Base64 and strict base64url
+structured-jades = "0.34"  # JWS and JAdES
 ```
 
 Rust 1.92 or newer. The signature and container crates work with `no_std + alloc`;
@@ -143,7 +144,7 @@ this terminal case is not full X.509 (2019) section 7.2.2 conformance.
 
 ## Implemented mechanisms
 
-This checkout targets the coordinated `0.23.2` release. Registry badges above
+The workspace manifest records the source version. Registry badges above
 show the versions currently published. Detailed contracts and examples live
 in each crate's README and API documentation.
 
@@ -167,6 +168,11 @@ in each crate's README and API documentation.
 `structured-asn1/hmac` provides incremental SHA-family HMAC and constant-time
 bit-prefix tag verification. `legacy-hmac` adds MD5 and RIPEMD-160; the same API
 is re-exported by `structured_cms::hmac`, without requiring CMS for HMAC users.
+
+`structured-asn1/aead` provides fixed-storage AES-GCM and ChaCha20-Poly1305
+for one message with a single detached tag. Authenticate before decryption
+and keep output from mutable sources private until the replay check succeeds.
+
 `structured-cms/password-protection` provides admitted PBKDF2, scrypt, PKCS#12
 KDF/MAC, PBMAC1 and CBC operations with wiping storage. The optional `openssl`
 feature handles traditional PEM protection and SEC1 EC / OpenSSL DSA conversion

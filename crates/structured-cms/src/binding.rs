@@ -271,6 +271,14 @@ fn check_signing_time(attributes: &Attributes<'_>, parent: &Reader<'_>) -> Resul
         return Ok(());
     };
     let value = attribute.single(FIELD)?;
+    signing_time(value, parent)
+}
+
+pub(crate) fn signing_time(
+    value: &structured_asn1::Element<'_>,
+    parent: &Reader<'_>,
+) -> Result<()> {
+    const FIELD: &str = "signerInfo.signedAttrs.signingTime";
     parent
         .execution()
         .charge_work(9)

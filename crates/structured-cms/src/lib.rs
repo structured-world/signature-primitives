@@ -34,6 +34,7 @@ pub mod openssl;
 pub mod payload;
 pub mod personal;
 pub mod prepare;
+pub mod produce;
 pub mod provider;
 pub mod signature_policy;
 pub mod signed;

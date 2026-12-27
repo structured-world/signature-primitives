@@ -26,6 +26,18 @@ pub enum CertificateChoice<'a> {
     Other(Element<'a>),
 }
 
+impl<'a> CertificateChoice<'a> {
+    pub(crate) fn bytes(self, message: &SignedData<'a>) -> &'a [u8] {
+        match self {
+            Self::X509(ordinal) => message.certificates()[ordinal].as_bytes(),
+            Self::Extended(element)
+            | Self::AttributeV1(element)
+            | Self::AttributeV2(element)
+            | Self::Other(element) => element.as_bytes(),
+        }
+    }
+}
+
 /// A schema-selected original `[0] IMPLICIT CertificateSet`, without a
 /// fabricated `SignedData` envelope. The same field kernel handles `PoE` extras.
 #[derive(Debug)]
@@ -166,6 +178,7 @@ pub struct SignedData<'a> {
     version: u64,
     required_version: u64,
     algorithms: OwnedVec<AlgorithmIdentifier<'a>>,
+    algorithm_set: &'a [u8],
     content: Encapsulated<'a>,
     choices: OwnedVec<CertificateChoice<'a>>,
     certificates: OwnedVec<Certificate<'a>>,
@@ -292,6 +305,7 @@ impl<'a> SignedData<'a> {
             version,
             required_version,
             algorithms,
+            algorithm_set: set.as_bytes(),
             content,
             choices,
             certificates,
@@ -336,6 +350,10 @@ impl<'a> SignedData<'a> {
     #[must_use]
     pub fn digest_algorithms(&self) -> &[AlgorithmIdentifier<'a>] {
         &self.algorithms
+    }
+
+    pub(crate) fn algorithm_set_encoding(&self) -> &'a [u8] {
+        self.algorithm_set
     }
     /// First-read original `SignerInfos` SET, preserving BER lengths/EOC for
     /// complete-object evidence inputs. Its members remain this same model.

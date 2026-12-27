@@ -1,5 +1,31 @@
 # structured-cms
 
+## Producing signed data
+
+`produce::prepare` takes a parsed signer certificate, a DER signature
+identifier, a digest and optional signing time. It hashes attached or
+detached id-data and the complete certificate. For a detached stream use
+`prepare_detached`. It reads to EOF once and retains no payload bytes.
+Pass `Prepared::signing_input()` to the external signer. It returns the
+universal DER SET over which the signature is made. `Prepared::assemble`
+consumes the result and writes the implicit signed-attributes tag, original
+certificate and any attached content into one accounted output.
+For a reusable, caller-funded buffer use `Prepared::assemble_into`. On a
+short buffer it reports the exact required length without changing the
+buffer or consuming the prepared input. Retry without hashing again.
+The caller supplies the corresponding key and CMS signature encoding.
+
+`produce::Augmentation` selects an actual signer of an original message.
+It preserves the original signed fields, parallel signers and each existing
+material occurrence. `signature_timestamp` and `archive_timestamp` return
+a pending `Stamp`. For an archive with a detached stream use
+`archive_timestamp_detached`. Send `request()` to the TSA and parse the
+reply as a `timestamp::Response`. `finish` checks the original request,
+selected TSA certificate, ESS, purpose, signature and imprint before
+insertion. It uses the retained provider output, without hashing the
+original payload again. The caller chooses a fresh nonce and handles
+trust, path restrictions, clock policy and validation-material selection.
+
 ## Constructing timestamp requests
 
 `timestamp::NewRequest::encode_der` encodes an RFC3161 request over an original

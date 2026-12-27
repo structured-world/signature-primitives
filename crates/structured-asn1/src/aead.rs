@@ -27,6 +27,8 @@ use ctutils::CtEq;
 use ghash::universal_hash::{Block, UniversalHash};
 use zeroize::Zeroizing;
 
+pub mod record;
+
 #[cfg(test)]
 mod tests;
 

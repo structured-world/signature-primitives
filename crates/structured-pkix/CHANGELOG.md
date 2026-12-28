@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.5](https://github.com/structured-world/signature-primitives/compare/structured-pkix-v0.35.4...structured-pkix-v0.35.5) - 2026-12-28
+
+### Added
+
+- *(ltv)* determine QC and QSCD status ([#465](https://github.com/structured-world/signature-primitives/pull/465))
+
 ## [0.35.4](https://github.com/structured-world/signature-primitives/compare/structured-pkix-v0.35.3...structured-pkix-v0.35.4) - 2026-12-28
 
 ### Added

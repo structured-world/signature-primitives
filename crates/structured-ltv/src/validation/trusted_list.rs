@@ -250,16 +250,17 @@ fn applicable<'a>(
     at: Instant,
     work: &impl Work,
 ) -> Result<Result<&'a State<'a>, Failure>, MemoryError> {
-    // PRO-4.3.4-03 and -03A check the entire original order, even after
-    // the first applicable record has been selected.
-    let mut previous = entry.current.start;
-    let mut selected = (at >= previous).then_some(&entry.current);
+    // PRO-4.3.4-03(b) includes the current start. Only history instances
+    // can duplicate a previous start under -03A(b). Check the full order.
+    // https://www.etsi.org/deliver/etsi_ts/119600_119699/119615/01.03.01_60/ts_119615v010301p.pdf#page=18
+    let mut previous = None;
+    let mut selected = (at >= entry.current.start).then_some(&entry.current);
     for state in entry.history {
         work.charge_work(1)?;
-        if state.start >= previous {
+        if state.start > entry.current.start || previous.is_some_and(|start| state.start >= start) {
             return Ok(Err(Failure::HistoryOrder(state.source)));
         }
-        previous = state.start;
+        previous = Some(state.start);
         if selected.is_none() && at >= state.start {
             selected = Some(state);
         }

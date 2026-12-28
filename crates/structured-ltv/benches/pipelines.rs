@@ -3,6 +3,8 @@
 
 #[path = "../tests/support/qualified.rs"]
 mod fixture;
+#[path = "../tests/support/report.rs"]
+mod report_fixture;
 
 use sha2::{Digest as _, Sha256};
 use std::{hint::black_box, sync::Arc, time::Instant as Clock};
@@ -430,12 +432,113 @@ fn qualified_signatures(memory: &Memory) {
     }
 }
 
+fn validation_report(memory: &Memory) {
+    use report_fixture::{CERT, CERTIFICATE, LINK, LIST, SECOND, SIGNATURE, TOKEN, source};
+    use std::fmt::Write as _;
+    use structured_ltv::{
+        report::{
+            Kind, Object, Origin, Reference, Signature, build, revocation_reason, status,
+            sub_indication,
+        },
+        validation::{SubIndication, long_term::Decision},
+    };
+    use structured_pkix::crl::Reason;
+
+    let objects = [
+        CERTIFICATE,
+        LIST,
+        TOKEN,
+        Object {
+            source: source(2, 1, 1),
+            ..CERTIFICATE
+        },
+    ];
+    let signatures = [
+        SIGNATURE,
+        Signature {
+            source: SECOND,
+            ..SIGNATURE
+        },
+    ];
+    let links = [
+        LINK,
+        Reference {
+            from: SECOND,
+            targets: &[objects[3].source],
+            ..LINK
+        },
+    ];
+    let make = || {
+        build(
+            black_box(&objects),
+            black_box(&signatures),
+            black_box(&links),
+            memory,
+        )
+        .unwrap()
+    };
+    let report = make();
+    assert_eq!(report.objects().len(), 3);
+    measure("report/build/two-signatures", 1024, || {
+        black_box(make());
+    });
+    let repeated: [Object<'_>; 64] = core::array::from_fn(|i| Object {
+        source: source(3, 1, i),
+        ..CERTIFICATE
+    });
+    measure("report/build/64-repeated", 128, || {
+        black_box(build(black_box(&repeated), &signatures, &[], memory).unwrap());
+    });
+    measure("report/objects", 32_768, || {
+        black_box(black_box(&report).objects());
+    });
+    measure("report/occurrences", 32_768, || {
+        black_box(black_box(&report).occurrences());
+    });
+    measure("report/signatures", 32_768, || {
+        black_box(black_box(&report).signatures());
+    });
+    measure("report/links", 32_768, || {
+        black_box(black_box(&report).links());
+    });
+    measure("report/targets", 32_768, || {
+        black_box(black_box(&report).targets(black_box(1)));
+    });
+    measure("report/id", 4096, || {
+        black_box(report.id(black_box(CERT), memory).unwrap());
+    });
+    let mut buffer = String::with_capacity(32);
+    let id = report.objects()[0].id;
+    measure("report/Id::fmt", 4096, || {
+        buffer.clear();
+        write!(&mut buffer, "{}", black_box(id)).unwrap();
+        black_box(&buffer);
+    });
+    measure("report/Kind::uri", 32_768, || {
+        black_box(black_box(Kind::Ocsp).uri());
+    });
+    measure("report/Origin::uri", 32_768, || {
+        black_box(black_box(Origin::Validation).uri());
+    });
+    let sub = SubIndication::TryLater;
+    measure("report/status", 32_768, || {
+        black_box(status(black_box(Decision::Finding(sub)), black_box(false)));
+    });
+    measure("report/sub_indication", 32_768, || {
+        black_box(sub_indication(black_box(sub)));
+    });
+    measure("report/revocation_reason", 32_768, || {
+        black_box(revocation_reason(black_box(Reason::KeyCompromise)));
+    });
+}
+
 fn main() {
     let memory = Memory::new(Arc::new(MemoryAccount::new(1 << 24, usize::MAX)));
     lengths(&memory);
     crl_access(&memory);
     validate_paths(&memory);
     qualified_signatures(&memory);
+    validation_report(&memory);
     digest_batches(&memory);
     digest_single(&memory);
 }

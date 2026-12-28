@@ -24,6 +24,17 @@ under the query that performs it; retained facts are never prepaid work.
 
 ## Facts
 
+- `report::build` maps established validation facts under [ETSI TS 119 102-2 V1.4.1 clause 4](https://www.etsi.org/deliver/etsi_ts/119100_119199/11910202/01.04.01_60/ts_11910202v010401p.pdf#page=16).
+  Use the original document, generation and node ordinal for each occurrence.
+  Supply the entire set used by the main and nested reports. The catalogue
+  shares same-kind objects with identical original bytes, keeps all occurrences
+  and assigns distinct identifiers to each signature. Retrieval URIs and
+  digests alone do not establish equality. Use the same report for all views.
+  The caller owns evidence acquisition, URI interpretation, disclosure and XML
+  serialization. `Id` display produces report-local XML identifiers. Use
+  `targets` to preserve the order of each reference group. Measure the public
+  operations with `cargo bench -p structured-ltv --bench pipelines`.
+
 - `validation::validate` implements the basic and with-time indication process
   of ETSI EN 319 102-1 V1.4.1 clauses 5.3.4 and 5.5.4 over caller-established
   format, cryptographic, path, revocation, anchor-recognition and time facts.

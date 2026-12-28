@@ -15,6 +15,7 @@
 //!   participant census derived from the format's receipts.
 //! - [`material`]: incorporated artifacts, their uses and archive coverage.
 //! - [`baseline`]: compositions over the format's stage reports.
+//! - [`report`]: report-local identities and typed links over established facts.
 //!
 //! # Issuers
 //!
@@ -104,6 +105,7 @@ pub mod baseline;
 pub mod credential;
 pub mod material;
 pub mod pki;
+pub mod report;
 pub mod source;
 pub mod timestamp;
 pub mod validation;

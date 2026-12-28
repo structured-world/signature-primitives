@@ -4,13 +4,14 @@
 //! evaluates certificate qualifications nor establishes trust in a list signer.
 
 pub mod profile;
+pub mod qualification;
 mod schema;
 #[cfg(test)]
 mod tests;
 
 use crate::reference::{LexicalSource, VisitError};
 use crate::scalar::{TextValue, TextXml};
-use crate::xml::{Access, AccessError, ChildError, Name, Node, Snapshot};
+use crate::xml::{Access, AccessError, ChildError, Name, Node, Snapshot, Xml};
 use schema::{Shape, shape};
 use structured_asn1::memory::{MemoryError, Work};
 use structured_ltv::source::Location;
@@ -135,6 +136,13 @@ type Reading<'a, X> = Fact<
     <X as crate::xml::Xml>::Generation,
 >;
 
+// Internal closing events delimit nested criteria even when XML node IDs
+// have no ordering or range semantics. The public visitor sees facts only.
+enum Event<'a, X: Xml> {
+    Fact(Reading<'a, X>),
+    End(Element),
+}
+
 /// Visit trusted-list facts in original document order without owning XML text.
 ///
 /// Supply an access guard using the execution constrained by both the original
@@ -148,7 +156,18 @@ type Reading<'a, X> = Fact<
 pub fn read<X: AuthenticatedXml, W: Work, V>(
     access: &Access<'_, X, W>,
     root: X::Id,
-    visitor: impl for<'a> FnMut(Reading<'a, X>) -> Result<(), V>,
+    mut visitor: impl for<'a> FnMut(Reading<'a, X>) -> Result<(), V>,
+) -> Result<(), ReadError<X, V>> {
+    events(access, root, |event| match event {
+        Event::Fact(fact) => visitor(fact),
+        Event::End(_) => Ok(()),
+    })
+}
+
+fn events<X: AuthenticatedXml, W: Work, V>(
+    access: &Access<'_, X, W>,
+    root: X::Id,
+    visitor: impl for<'a> FnMut(Event<'a, X>) -> Result<(), V>,
 ) -> Result<(), ReadError<X, V>> {
     let coverage = access
         .query(root, |xml, snapshot, work| {
@@ -173,6 +192,7 @@ pub fn read<X: AuthenticatedXml, W: Work, V>(
         excluded,
     }
     .element(root, None, Element::TrustServiceStatusList, 0)
+    .map(|_| ())
 }
 
 struct Reader<'a, 'xml, X: AuthenticatedXml, W: Work, F> {
@@ -183,7 +203,7 @@ struct Reader<'a, 'xml, X: AuthenticatedXml, W: Work, F> {
 
 impl<X: AuthenticatedXml, W: Work, V, F> Reader<'_, '_, X, W, F>
 where
-    F: for<'a> FnMut(Reading<'a, X>) -> Result<(), V>,
+    F: for<'a> FnMut(Event<'a, X>) -> Result<(), V>,
 {
     fn element(
         &mut self,
@@ -191,7 +211,7 @@ where
         parent: Option<(X::Id, Element)>,
         element: Element,
         depth: u8,
-    ) -> Result<(), ReadError<X, V>> {
+    ) -> Result<bool, ReadError<X, V>> {
         // The only recursive grammar is CriteriaList. Bound stack independently
         // of a caller's Work limit, before descending or invoking a callback.
         if depth == 32 {
@@ -202,11 +222,11 @@ where
             node,
         };
         let parent_node = parent.map(|(node, _)| node);
-        (self.visitor)(Fact {
+        (self.visitor)(Event::Fact(Fact {
             location,
             parent: parent_node,
             value: Value::Element(element),
-        })
+        }))
         .map_err(Error::Visitor)?;
         for &(attribute, name, required) in
             schema::attributes(element, parent.map(|(_, kind)| kind))
@@ -226,7 +246,7 @@ where
                         {
                             return Err(Error::Malformed(node));
                         }
-                        (self.visitor)(Fact {
+                        (self.visitor)(Event::Fact(Fact {
                             location,
                             parent: parent_node,
                             value: Value::Attribute {
@@ -234,7 +254,7 @@ where
                                 attribute,
                                 lexical,
                             },
-                        })
+                        }))
                         .map_err(Error::Visitor)
                     })
                     .map_err(VisitError::Processing)?
@@ -242,10 +262,14 @@ where
                 })
                 .map_err(visit_error)?;
         }
+        let mut populated = true;
         match shape(element) {
             Shape::Text => self.text(location, parent_node, element),
             Shape::Opaque => Ok(()),
-            Shape::Extension => self.extension(node, element, depth),
+            Shape::Extension => {
+                populated = self.extension(node, element, depth)?;
+                Ok(())
+            }
             Shape::Sequence(fields) => self.sequence(node, element, depth, fields),
             Shape::Choice(elements, min, max) => {
                 self.choice(node, element, depth, elements, min..=max, false)
@@ -253,7 +277,9 @@ where
             Shape::RepeatedChoiceArm(elements) => {
                 self.choice(node, element, depth, elements, 1..=usize::MAX, true)
             }
-        }
+        }?;
+        (self.visitor)(Event::End(element)).map_err(Error::Visitor)?;
+        Ok(populated)
     }
 
     fn text(
@@ -285,11 +311,11 @@ where
                                 return Err(Error::Malformed(location.node));
                             }
                         }
-                        (self.visitor)(Fact {
+                        (self.visitor)(Event::Fact(Fact {
                             location,
                             parent,
                             value: Value::Text { element, lexical },
-                        })
+                        }))
                         .map_err(Error::Visitor)
                     },
                 )
@@ -348,14 +374,15 @@ where
                     }
                 }
             } else {
-                self.element(child, Some((node, owner)), element, depth + 1)?;
-                assertion |= matches!(
-                    element,
-                    Element::KeyUsage
-                        | Element::PolicySet
-                        | Element::CriteriaList
-                        | Element::OtherCriteriaList
-                );
+                let populated = self.element(child, Some((node, owner)), element, depth + 1)?;
+                assertion |= populated
+                    && matches!(
+                        element,
+                        Element::KeyUsage
+                            | Element::PolicySet
+                            | Element::CriteriaList
+                            | Element::OtherCriteriaList
+                    );
             }
         }
         if fields.get(field).is_some_and(|rule| count < rule.min)
@@ -366,8 +393,9 @@ where
         if owner == Element::TrustServiceStatusList && self.excluded.is_some() && !omitted {
             return Err(Error::Uncovered(node));
         }
-        // §5.5.9.2.2.0 requires a non-empty sequence of assertions. Description
-        // is explanatory and cannot by itself turn into a qualifier criterion.
+        // §5.5.9.2.2.0 requires actual assertions. Neither a description
+        // nor an empty otherCriteriaList supplies one.
+        // https://www.etsi.org/deliver/etsi_ts/119600_119699/119612/02.04.01_60/ts_119612v020401p.pdf#page=46
         if owner == Element::CriteriaList && !assertion {
             return Err(Error::Malformed(node));
         }
@@ -417,7 +445,8 @@ where
         parent: X::Id,
         owner: Element,
         depth: u8,
-    ) -> Result<(), ReadError<X, V>> {
+    ) -> Result<bool, ReadError<X, V>> {
+        let mut populated = false;
         let vocabulary = if owner == Element::Extension {
             schema::EXTENSIONS
         } else {
@@ -457,11 +486,12 @@ where
                             }
                             Node::Other => return Ok(None),
                         }
-                        (self.visitor)(Fact {
+                        populated = true;
+                        (self.visitor)(Event::Fact(Fact {
                             location,
                             parent: Some(parent),
                             value: Value::Opaque(value),
-                        })
+                        }))
                         .map_err(Error::Visitor)?;
                         Ok(None)
                     })
@@ -470,6 +500,7 @@ where
                 })
                 .map_err(visit_error)?;
             if let Some(element) = classified {
+                populated = true;
                 self.element(node, Some((parent, owner)), element, depth + 1)?;
             }
             next = self
@@ -477,7 +508,7 @@ where
                 .next_sibling(parent, node)
                 .map_err(Error::Access)?;
         }
-        Ok(())
+        Ok(populated)
     }
 
     fn classify(
@@ -533,18 +564,24 @@ fn valid_attribute(
         // TS 119 612 V2.4.1 §5.2.1 requires the exact Annex D.1 URI characters.
         Attribute::Tag => Ok(lexical == "http://uri.etsi.org/19612/TSLTag"),
         Attribute::Assertion => Ok(matches!(lexical, "all" | "atLeastOne" | "none")),
-        Attribute::KeyUsageName => Ok(matches!(
-            lexical,
-            "digitalSignature"
-                | "nonRepudiation"
-                | "keyEncipherment"
-                | "dataEncipherment"
-                | "keyAgreement"
-                | "keyCertSign"
-                | "crlSign"
-                | "encipherOnly"
-                | "decipherOnly"
-        )),
+        Attribute::KeyUsageName => Ok(key_usage_bit(lexical).is_some()),
         _ => Ok(true),
     }
+}
+
+// ETSI TS 119 612 §5.5.9.2.2.1, in RFC 5280 §4.2.1.3 bit order.
+// https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3
+fn key_usage_bit(name: &str) -> Option<u16> {
+    Some(match name {
+        "digitalSignature" => 1 << 0,
+        "nonRepudiation" => 1 << 1,
+        "keyEncipherment" => 1 << 2,
+        "dataEncipherment" => 1 << 3,
+        "keyAgreement" => 1 << 4,
+        "keyCertSign" => 1 << 5,
+        "crlSign" => 1 << 6,
+        "encipherOnly" => 1 << 7,
+        "decipherOnly" => 1 << 8,
+        _ => return None,
+    })
 }

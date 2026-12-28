@@ -16,6 +16,8 @@
 //! - [`material`]: incorporated artifacts, their uses and archive coverage.
 //! - [`baseline`]: compositions over the format's stage reports.
 //! - [`report`]: report-local identities and typed links over established facts.
+//! - [`validation::trusted_list`]: service matching, qualified certificate
+//!   and device decisions over authenticated national lists.
 //!
 //! # Issuers
 //!

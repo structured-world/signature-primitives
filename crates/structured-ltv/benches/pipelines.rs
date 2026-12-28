@@ -5,6 +5,8 @@
 mod fixture;
 #[path = "../tests/support/report.rs"]
 mod report_fixture;
+#[path = "../tests/support/trusted_list.rs"]
+mod trust_fixture;
 
 use sha2::{Digest as _, Sha256};
 use std::{hint::black_box, sync::Arc, time::Instant as Clock};
@@ -532,8 +534,84 @@ fn validation_report(memory: &Memory) {
     });
 }
 
+fn trusted_lists(memory: &Memory) {
+    use structured_ltv::validation::trusted_list::{
+        CA_QC, CertificateFacts, Entry, List, Rule, State, applies, determine, services,
+    };
+    use structured_pkix::{Certificate, oid};
+    use trust_fixture::{BEST, CERT, CONDITIONS, ENTRY, FACTS, LOOKUP, STATE, certificate};
+
+    let bytes = certificate(oid::QCT_ESIGN.as_bytes());
+    let parser = Parser::new(
+        Encoding::Der,
+        Limits {
+            max_work: u64::MAX,
+            ..Limits::default()
+        },
+        memory.clone(),
+    );
+    let cert = Certificate::read(&parser, &bytes, 0).unwrap();
+    let statements = cert
+        .tbs()
+        .extensions()
+        .qc_statements(memory)
+        .unwrap()
+        .unwrap();
+    measure("pkix/types-with-count", 2048, || {
+        black_box(black_box(&statements).types_with_count(memory).unwrap());
+    });
+    measure("trusted-list/read", 512, || {
+        black_box(CertificateFacts::read(CERT, black_box(&cert), memory).unwrap());
+    });
+    let decoded = CertificateFacts::read(CERT, &cert, memory).unwrap();
+    measure("trusted-list/facts", 8192, || {
+        black_box(black_box(&decoded).facts());
+    });
+    let facts = decoded.facts();
+    measure("trusted-list/applies", 4096, || {
+        black_box(applies(black_box(CONDITIONS), &facts, memory).unwrap());
+    });
+    let rules = [Rule {
+        source: STATE.source,
+        critical: false,
+        conditions: CONDITIONS,
+        qualifiers: &["http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/QCWithQSCD"],
+    }];
+    let entries = [Entry {
+        current: State {
+            start: BEST,
+            qualifications: &rules,
+            ..STATE
+        },
+        history: &[STATE],
+        ..ENTRY
+    }];
+    let list = List {
+        country: "EL",
+        entries: &entries,
+    };
+    measure("trusted-list/services", 4096, || {
+        black_box(services(black_box(&list), CERT, CA_QC, BEST, memory).unwrap());
+    });
+    let found = services(&list, CERT, CA_QC, BEST, memory).unwrap();
+    measure("trusted-list/select", 8192, || {
+        black_box(black_box(&found).select(LOOKUP.path, memory).unwrap());
+    });
+    measure("trusted-list/determine/two-instants", 1024, || {
+        black_box(determine(black_box(&list), &facts, LOOKUP, memory).unwrap());
+    });
+    let same = structured_ltv::validation::qualified::Lookup {
+        best_signature_time: FACTS.not_before,
+        ..LOOKUP
+    };
+    measure("trusted-list/determine/same-instant", 2048, || {
+        black_box(determine(black_box(&list), &facts, same, memory).unwrap());
+    });
+}
+
 fn main() {
     let memory = Memory::new(Arc::new(MemoryAccount::new(1 << 24, usize::MAX)));
+    trusted_lists(&memory);
     lengths(&memory);
     crl_access(&memory);
     validate_paths(&memory);

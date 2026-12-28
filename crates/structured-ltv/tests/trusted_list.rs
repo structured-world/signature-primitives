@@ -375,17 +375,31 @@ fn history_and_evidence() {
         let found = services(&list, CERT, CA_QC, time, &work).unwrap();
         assert_eq!(found.matches[0].state.unwrap().source, source);
     }
-    let entries = [Entry {
-        history: &[earlier],
-        ..ENTRY
-    }];
-    let invalid = publication(&entries);
-    assert_eq!(
-        services(&invalid, CERT, CA_QC, BEST, &work)
-            .unwrap()
-            .failure,
-        Some(Failure::HistoryOrder(earlier.source))
-    );
+    // PRO-4.3.4-03A rejects duplicate and reversed previous starts
+    // even when the current state already covers the query.
+    let older = State {
+        source: Object(9),
+        start: Instant::new(ISSUED.seconds() - 1, 0).unwrap(),
+        ..earlier
+    };
+    for first in [earlier, older] {
+        let history = [first, earlier];
+        let entries = [Entry {
+            current: State {
+                start: BEST,
+                ..STATE
+            },
+            history: &history,
+            ..ENTRY
+        }];
+        let invalid = publication(&entries);
+        assert_eq!(
+            services(&invalid, CERT, CA_QC, BEST, &work)
+                .unwrap()
+                .failure,
+            Some(Failure::HistoryOrder(earlier.source))
+        );
+    }
     let entries = [Entry {
         current: State {
             start: BEST,
@@ -423,6 +437,54 @@ fn history_and_evidence() {
         assert_eq!(found.failure, failure);
         assert!(found.matches.is_empty());
     }
+}
+
+// PRO-4.3.4-03(b) selects the current state at its inclusive start.
+// A tied previous start must not bring a withdrawn status into QC.
+#[test]
+fn current_wins_over_tied_history() {
+    let history = [
+        State {
+            source: Object(7),
+            status: WITHDRAWN,
+            ..STATE
+        },
+        State {
+            source: Object(8),
+            start: Instant::new(ISSUED.seconds() - 1, 0).unwrap(),
+            ..STATE
+        },
+    ];
+    let entries = [Entry {
+        history: &history,
+        ..ENTRY
+    }];
+    let list = publication(&entries);
+    let work = memory();
+    for time in [ISSUED, BEST] {
+        let services = services(&list, CERT, CA_QC, time, &work).unwrap();
+        assert_eq!(services.failure, None);
+        assert_eq!(services.matches[0].state.unwrap().source, STATE.source);
+        assert_eq!(
+            services.matches[0].entry.history[0].source,
+            history[0].source
+        );
+    }
+    let result = determine(&list, &FACTS, LOOKUP, &work).unwrap();
+    assert_eq!(result.qc.result, Process::Passed(Purpose::Signature));
+    assert_eq!(result.qscd.result, Process::Passed(Device::Qualified));
+    let bindings = [structured_ltv::validation::trusted_list::Binding {
+        time: history[1].start,
+        ..BINDING
+    }];
+    let entries = [Entry {
+        history: &history,
+        bindings: &bindings,
+        ..ENTRY
+    }];
+    let earlier = publication(&entries);
+    let result = services(&earlier, CERT, CA_QC, history[1].start, &work).unwrap();
+    assert_eq!(result.matches[0].state.unwrap().source, history[1].source);
 }
 
 // The same ordinal in two catalogues must not select the other anchor.

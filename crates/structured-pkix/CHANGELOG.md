@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.3](https://github.com/structured-world/signature-primitives/compare/structured-pkix-v0.35.2...structured-pkix-v0.35.3) - 2026-12-28
+
+### Added
+
+- *(xades)* project trusted-list criteria ([#459](https://github.com/structured-world/signature-primitives/pull/459))
+
 ## [0.35.2](https://github.com/structured-world/signature-primitives/compare/structured-pkix-v0.35.1...structured-pkix-v0.35.2) - 2026-12-27
 
 ### Added

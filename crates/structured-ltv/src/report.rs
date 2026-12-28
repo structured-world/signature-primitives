@@ -184,11 +184,9 @@ pub struct Object<'a> {
     pub proofs: &'a [Proof],
 }
 
-/// A signature identification and its completed validation (§4.3.3–4).
+/// The identification element (§4.3.3), present as one unit.
 #[derive(Debug, Clone, Copy)]
-pub struct Signature<'a> {
-    /// Original signature identity, independent of the signature value.
-    pub source: Source,
+pub struct Identification<'a> {
     /// Digest of the data to be signed.
     pub dtbsr: Digest<'a>,
     /// Only the DTBSR was processed.
@@ -199,6 +197,15 @@ pub struct Signature<'a> {
     pub value: Option<&'a [u8]>,
     /// Identifier supplied by the driving application.
     pub application_id: Option<&'a str>,
+}
+
+/// A signature and its completed validation (§4.3.3–4).
+#[derive(Debug, Clone, Copy)]
+pub struct Signature<'a> {
+    /// Original signature identity, independent of the signature value.
+    pub source: Source,
+    /// Absent only for an unprocessable signature or a nested object report.
+    pub identification: Option<Identification<'a>>,
     /// Final decision, with its reason and retry condition.
     pub decision: Decision,
     /// Additional sub-indications in report order.
@@ -289,7 +296,8 @@ pub struct Entry<'a> {
 
 /// A signature and its associated report evidence.
 pub struct Signed<'a> {
-    /// Unique report identifier.
+    /// Unique report identifier. Only emit it as a `SignatureIdentifier`
+    /// attribute if identification is present.
     pub id: Id,
     /// Original signature facts.
     pub signature: &'a Signature<'a>,
@@ -475,7 +483,21 @@ impl<'a, W: Work> Report<'a, W> {
         let mut top_level = false;
         for signature in signatures {
             work.charge_work(1)?;
-            if signature.dtbsr.algorithm.is_empty() || signature.dtbsr.value.is_empty() {
+            // §4.3.3.1 permits omission for FORMAT_FAILURE and for a
+            // validation object report, but a present element needs DTBSR.
+            // https://www.etsi.org/deliver/etsi_ts/119100_119199/11910202/01.04.01_60/ts_11910202v010401p.pdf#page=19
+            let identified = match signature.identification {
+                Some(identification) => {
+                    !identification.dtbsr.algorithm.is_empty()
+                        && !identification.dtbsr.value.is_empty()
+                }
+                None => {
+                    signature.nested_object.is_some()
+                        || signature.decision
+                            == Decision::Finding(crate::validation::SubIndication::FormatFailure)
+                }
+            };
+            if !identified {
                 return Err(Error::Identification(signature.source));
             }
             let id = Id {
@@ -589,7 +611,9 @@ impl<'a, W: Work> Report<'a, W> {
 
     fn matches(&self, role: Role<'_>, id: Id, position: usize, count: usize) -> bool {
         if id.signature {
-            return matches!(role, Role::Crypto { .. } | Role::Provision { .. });
+            return matches!(role, Role::Provision { .. })
+                || (matches!(role, Role::Crypto { .. })
+                    && self.signatures[id.index].signature.identification.is_some());
         }
         let object = self.objects[id.index].object;
         match role {

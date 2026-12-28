@@ -11,6 +11,64 @@ use structured_ltv::{
 };
 use structured_pkix::{crl::Reason, temporal::Instant};
 
+#[test]
+fn malformed_signature_does_not_require_a_fabricated_digest() {
+    // §4.3.3.1 permits omitting identification for FORMAT_FAILURE.
+    let budget = work(1 << 20, usize::MAX);
+    let signatures = [Signature {
+        decision: Decision::Finding(Sub::FormatFailure),
+        identification: None,
+        ..SIGNATURE
+    }];
+    let report = build(&[], &signatures, &[], &budget).unwrap();
+    assert_eq!(
+        report.signatures()[0].status.sub,
+        Some("urn:etsi:019102:subindication:FORMAT_FAILURE")
+    );
+    let ordinary = Signature {
+        identification: None,
+        ..SIGNATURE
+    };
+    assert!(matches!(
+        build(&[], &[ordinary], &[], &budget),
+        Err(Error::Identification(_))
+    ));
+    let broken = Signature {
+        identification: Some(Identification {
+            dtbsr: Digest {
+                algorithm: "",
+                value: &[],
+            },
+            ..SIGNATURE.identification.unwrap()
+        }),
+        ..signatures[0]
+    };
+    assert!(matches!(
+        build(&[], &[broken], &[], &budget),
+        Err(Error::Identification(_))
+    ));
+    let nested = Signature {
+        source: SECOND,
+        nested_object: Some(STAMP),
+        ..ordinary
+    };
+    let both = [SIGNATURE, nested];
+    assert!(build(&[TOKEN], &both, &[], &budget).is_ok());
+    let crypto = Reference {
+        role: Role::Crypto {
+            algorithm: DIGEST.algorithm,
+            secure: true,
+            not_after: None,
+        },
+        targets: &[SECOND],
+        ..LINK
+    };
+    assert!(matches!(
+        build(&[TOKEN], &both, &[crypto], &budget),
+        Err(Error::WrongType(_))
+    ));
+}
+
 fn work(bytes: usize, units: usize) -> Memory {
     Memory::new(Arc::new(MemoryAccount::new(bytes, units)))
 }

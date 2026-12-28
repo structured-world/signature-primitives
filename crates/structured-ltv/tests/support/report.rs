@@ -1,5 +1,7 @@
 use structured_ltv::{
-    report::{Digest, Kind, Object, Reference, Representation, Role, Signature, Source},
+    report::{
+        Digest, Identification, Kind, Object, Reference, Representation, Role, Signature, Source,
+    },
     source::Snapshot,
     validation::long_term::Decision,
 };
@@ -25,11 +27,13 @@ pub const DIGEST: Digest<'static> = Digest {
 };
 pub const SIGNATURE: Signature<'static> = Signature {
     source: SIG,
-    dtbsr: DIGEST,
-    hash_only: false,
-    doc_hash_only: false,
-    value: Some(b"signature"),
-    application_id: None,
+    identification: Some(Identification {
+        dtbsr: DIGEST,
+        hash_only: false,
+        doc_hash_only: false,
+        value: Some(b"signature"),
+        application_id: None,
+    }),
     decision: Decision::Passed,
     additional: &[],
     best: None,

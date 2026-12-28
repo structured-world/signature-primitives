@@ -30,6 +30,7 @@ pub mod long_term;
 pub mod policy;
 pub mod qualified;
 mod recognition;
+pub mod trusted_list;
 mod validate;
 pub use recognition::Recognition;
 

@@ -3,7 +3,8 @@
 //! ETSI TS 119 172-4 V1.2.1 clause 4 and Annex A:
 //! <https://www.etsi.org/deliver/etsi_ts/119100_119199/11917204/01.02.01_60/ts_11917204v010201p.pdf>.
 //! The caller supplies established TS 119 615 results, including the original
-//! certificate, service instances and historical qualifiers. This module
+//! service, certificate and device answers from [`super::trusted_list::determine`]
+//! or equivalent evidence. This module
 //! neither acquires trust lists nor infers recognition from certificate claims.
 
 use super::{

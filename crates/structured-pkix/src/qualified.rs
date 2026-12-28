@@ -152,12 +152,25 @@ impl<'a> QcStatements<'a> {
     /// This is what separates a signature made by a person from a seal made by
     /// an organization, which is a difference the report must never collapse.
     pub fn types<W: Work>(&self, execution: &W) -> Result<OwnedVec<QualifiedType>> {
+        self.types_with_count(execution).map(|(types, _)| types)
+    }
+
+    /// Return the recognized purposes and the number of identifiers in
+    /// the original statement, including unknown identifiers. A missing
+    /// statement has count zero. An empty statement is malformed.
+    ///
+    /// # Errors
+    /// Returns a decoding or resource error from the original statement.
+    pub fn types_with_count<W: Work>(
+        &self,
+        execution: &W,
+    ) -> Result<(OwnedVec<QualifiedType>, usize)> {
         const FIELD: &str = "extensions.qcStatements.qcType";
         // Statement information lives inside the DER certificate like every
         // extension value, so its re-parses below are DER whatever parser
         // carries the budget.
         let Some(statement) = self.get(oid::QC_TYPE, execution)? else {
-            return Ok(execution.memory().vector());
+            return Ok((execution.memory().vector(), 0));
         };
         let info = statement
             .info
@@ -178,9 +191,14 @@ impl<'a> QcStatements<'a> {
             ));
         }
         let mut inside = reader.enter(&sequence).field(FIELD)?;
+        if inside.is_empty() || !reader.is_empty() {
+            return Err(Error::new(ErrorCode::MalformedValue, FIELD, statement.at));
+        }
         let mut types = execution.vector();
+        let mut count = 0;
         while !inside.is_empty() {
             let identifier = inside.read_oid().field(FIELD)?;
+            count += 1;
             // An identifier this crate does not know is a kind defined
             // elsewhere. It is skipped rather than refused, and stays visible
             // through the statement it was written in.
@@ -199,7 +217,7 @@ impl<'a> QcStatements<'a> {
             }
         }
 
-        Ok(types.into_owned())
+        Ok((types.into_owned(), count))
     }
 
     /// How long the issuer says it keeps what is needed to check this

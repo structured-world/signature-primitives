@@ -80,6 +80,16 @@ under the query that performs it; retained facts are never prepaid work.
   The report and temporary proof store use accounted, fallible memory.
   `validate_past_signature` can also operate on provisional next-token
   proofs within a format's Evidence Record validation.
+- `validation::trusted_list` implements [ETSI TS 119 615 V1.3.1 clauses 4.3 to 4.5](https://www.etsi.org/deliver/etsi_ts/119600_119699/119615/01.03.01_60/ts_119615v010301p.pdf#page=16).
+  Supply a single authenticated publication with original service histories,
+  certificate-specific path or direct identity comparisons and issuer
+  evidence. A failed authentication must remain a failure outside this input.
+  `CertificateFacts::read` extracts subscriber claims under the original and
+  current budgets. `services` retains all matching entries and their applicable
+  states. `determine` uses the final `Lookup` and compares the complete purpose
+  results at both instants. Pass its `service`, `qc` and `qscd` fields to the
+  applicability process. Keep the two evaluations for diagnostics, including
+  the distinction between an empty search and unavailable evidence.
 - `validation::qualified::assess` applies [ETSI TS 119 172-4 V1.2.1 clause 4](https://www.etsi.org/deliver/etsi_ts/119100_119199/11917204/01.02.01_60/ts_11917204v010201p.pdf)
   to one signer's established facts. Select the real-time or deferred profile
   before requesting status information. Supply the authenticated CA/QC service

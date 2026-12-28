@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.4](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.35.3...structured-cades-v0.35.4) - 2026-12-28
+
+### Added
+
+- *(ltv)* map validation report objects ([#462](https://github.com/structured-world/signature-primitives/pull/462))
+
 ## [0.35.3](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.35.2...structured-cades-v0.35.3) - 2026-12-28
 
 ### Added

@@ -95,10 +95,22 @@ pub fn applies(
     facts: &Facts<'_>,
     work: &impl Work,
 ) -> Result<Match, MemoryError> {
-    let mut answers = work.vector();
-    answers.try_reserve_exact(conditions.len())?;
-    for &condition in conditions {
-        work.charge_work(1)?;
+    // Keep common trees on the stack. Both paths use the same evaluator
+    // and charge the read and write of each condition before evaluation.
+    let mut inline = [Match::Unknown; 8];
+    let mut heap;
+    let answers = if conditions.len() <= inline.len() {
+        &mut inline[..conditions.len()]
+    } else {
+        heap = work.vector();
+        heap.try_reserve_exact(conditions.len())?;
+        for _ in conditions {
+            heap.try_push(Match::Unknown)?;
+        }
+        &mut *heap
+    };
+    for (index, &condition) in conditions.iter().enumerate() {
+        work.charge_work(2)?;
         let answer = match condition {
             Condition::KeyUsage {
                 required,
@@ -130,7 +142,7 @@ pub fn applies(
                 let mut value = if all { Match::Yes } else { Match::No };
                 for &child in children {
                     work.charge_work(1)?;
-                    let Some(&answer) = answers.get(child) else {
+                    let Some(&answer) = answers[..index].get(child) else {
                         return Ok(Match::Unknown);
                     };
                     if answer == stop {
@@ -150,7 +162,7 @@ pub fn applies(
                 }
             }
         };
-        answers.try_push(answer)?;
+        answers[index] = answer;
     }
     Ok(answers.last().copied().unwrap_or(Match::Unknown))
 }

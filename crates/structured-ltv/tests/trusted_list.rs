@@ -578,6 +578,30 @@ fn criteria() {
     );
 }
 
+// Small and large trees share the same semantics, including malformed
+// forward references. Only the large tree needs allocator capacity.
+#[test]
+fn criterion_scratch() {
+    let mut conditions = [Condition::Subject(&[oid::COMMON_NAME]); 9];
+    conditions[7] = Condition::All(&[0, 1, 2, 3, 4, 5, 6]);
+    conditions[8] = Condition::All(&[7]);
+    let work = budget(0, 1000);
+    assert_eq!(
+        applies(&conditions[..8], &FACTS, &work).unwrap(),
+        Match::Yes
+    );
+    assert_eq!(
+        applies(&conditions, &FACTS, &work),
+        Err(MemoryError::LimitExceeded)
+    );
+    let work = memory();
+    assert_eq!(applies(&conditions, &FACTS, &work).unwrap(), Match::Yes);
+    assert_eq!(work.used(), 0);
+    conditions[7] = Condition::All(&[8]);
+    assert_eq!(applies(&conditions, &FACTS, &work).unwrap(), Match::Unknown);
+    assert_eq!(work.used(), 0);
+}
+
 // Tables 6 and 7 override the certificate only for applicable qualifiers.
 #[test]
 fn device_qualifiers() {

@@ -337,6 +337,30 @@ fn every_form_reads_as_the_resident_message_and_replays_its_content() {
 }
 
 #[test]
+fn the_chosen_page_bounds_every_read_of_the_message_and_its_content() {
+    // Where one read is expensive the caller picks the page once. It must not
+    // change what is read, and must hold for the content as well.
+    for Fixture { bytes, encoding } in fixtures() {
+        let resident_parser = Parser::new(encoding, Limits::default(), memory());
+        let resident = SignedData::read(&resident_parser, &bytes, 0).unwrap();
+        let parser = Parser::new(encoding, Limits::default(), memory());
+        let mut reads = Vec::new();
+        for page in [1, 16, 256] {
+            let file = File::new(&bytes);
+            let size = NonZeroUsize::new(page).unwrap();
+            let message = finish(Message::read_paged(&file, &parser, size)).unwrap();
+            assert_same(&message.metadata().unwrap(), &resident);
+            if let Some(mut payload) = message.payload() {
+                finish(payload.stream(&mut Bytes(Vec::new()), &memory())).unwrap();
+            }
+            assert_eq!(file.longest.get(), page);
+            reads.push(file.reads.get());
+        }
+        assert!(reads.is_sorted_by(|more, fewer| more > fewer), "{reads:?}");
+    }
+}
+
+#[test]
 fn the_message_reader_stands_where_the_resident_one_does() {
     // Nested checks take a reader of the producing session, and their errors
     // carry its depth and path.

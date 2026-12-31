@@ -116,6 +116,7 @@ pub struct Message<'a, S: RangeSource> {
     encapsulated: Encapsulation,
     // Certificates, revocations and signers, in one original run.
     rest: Fragment,
+    page: NonZeroUsize,
 }
 
 struct Encapsulation {
@@ -146,13 +147,28 @@ impl<'a, S: RangeSource> Message<'a, S> {
     /// # Errors
     /// A failed or changed source, malformed framing, or refused resources.
     pub async fn read(source: &'a S, parser: &'a Parser) -> Result<Self, Error<S::Error>> {
+        Self::read_paged(source, parser, PAGE).await
+    }
+
+    /// Reads as [`Self::read`] does, in reads of at most `page` octets, for a
+    /// source where one read costs much more than the octets it returns.
+    ///
+    /// One page is held during the read. [`Self::payload`] keeps the choice.
+    ///
+    /// # Errors
+    /// What [`Self::read`] refuses.
+    pub async fn read_paged(
+        source: &'a S,
+        parser: &'a Parser,
+        page: NonZeroUsize,
+    ) -> Result<Self, Error<S::Error>> {
         let stamp = source.stamp();
         let bounds = Span {
             start: 0,
             length: stamp.length,
         };
         let work = parser.memory().execution_for(parser);
-        let window = Window::new(source, stamp, bounds, work)
+        let window = Window::paged(source, stamp, bounds, work, page)
             .map_err(|error| Error::acquisition(error, ENVELOPE))?;
         let sequence = Tag::constructed(universal::SEQUENCE);
         let mut frames = FrameReader::new(window, parser.encoding());
@@ -211,6 +227,7 @@ impl<'a, S: RangeSource> Message<'a, S> {
             algorithms,
             encapsulated,
             rest,
+            page,
         })
     }
 
@@ -269,7 +286,7 @@ impl<'a, S: RangeSource> Message<'a, S> {
             parser: self.parser,
             stamp: self.stamp,
             carrier,
-            page: PAGE,
+            page: self.page,
         })
     }
 
@@ -293,8 +310,8 @@ pub struct Payload<'a, S: RangeSource> {
 }
 
 impl<S: RangeSource> Payload<'_, S> {
-    /// Acquires in reads of at most `page` octets instead of [`PAGE`]. One page
-    /// is held during a pass.
+    /// Acquires in reads of at most `page` octets instead of the page the
+    /// message was read with. One page is held during a pass.
     #[must_use]
     pub fn paged(self, page: NonZeroUsize) -> Self {
         Self { page, ..self }

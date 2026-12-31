@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.7](https://github.com/structured-world/signature-primitives/compare/structured-dstu4145-v0.35.6...structured-dstu4145-v0.35.7) - 2026-12-31
+
+### Added
+
+- *(cms)* read attached SignedData by range ([#471](https://github.com/structured-world/signature-primitives/pull/471))
+
 ## [0.35.6](https://github.com/structured-world/signature-primitives/compare/structured-dstu4145-v0.35.5...structured-dstu4145-v0.35.6) - 2026-12-28
 
 ### Fixed

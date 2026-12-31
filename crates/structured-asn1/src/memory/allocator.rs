@@ -69,6 +69,27 @@ fn transfer<T, W: Work, V: Work>(
     unsafe { allocator_api2::vec::Vec::from_raw_parts_in(pointer, length, capacity, allocator) }
 }
 
+/// Appends plain values in one copy, into capacity the caller has reserved.
+/// `Vec::extend_from_slice` clones and checks capacity once per element here.
+///
+/// # Panics
+/// Without room for every value: nothing is written then.
+pub(super) fn append<T: Copy, W: Work>(
+    target: &mut allocator_api2::vec::Vec<T, AccountAllocator<W>>,
+    values: &[T],
+) {
+    let length = target.len();
+    let spare = target.spare_capacity_mut();
+    assert!(spare.len() >= values.len(), "capacity is reserved first");
+    // SAFETY: the check above bounds the write by the spare capacity, which the
+    // exclusive borrow of `target` keeps apart from `values`. T is Copy, so the
+    // bitwise copy initializes exactly the elements the new length adds.
+    unsafe {
+        core::ptr::copy_nonoverlapping(values.as_ptr(), spare.as_mut_ptr().cast(), values.len());
+        target.set_len(length + values.len());
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct AccountAllocator<W: Work = Memory> {
     execution: W,

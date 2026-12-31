@@ -1,13 +1,17 @@
 //! `SignedData` catalogues and version facts, without application trust decisions.
 
 use crate::content::{ContentInfo, Encapsulated};
-pub mod ranged;
 use crate::signer::{SignerInfo, required};
 use crate::{Error, ErrorCode, Result, oid};
 use structured_asn1::memory::{OwnedVec, Work};
-use structured_asn1::{Element, Encoding, Oid, Parser, Reader, Span, Tag, universal};
+use structured_asn1::{Element, Oid, Parser, Reader, Span, Tag, universal};
 use structured_pkix::{AlgorithmIdentifier, Certificate};
+
+mod metadata;
+pub mod ranged;
 pub mod revocation;
+
+pub use metadata::Metadata;
 
 /// One original certificate CHOICE (RFC5652 §10.2.2).
 ///
@@ -173,22 +177,9 @@ impl<'a> OtherRevocationInfo<'a> {
 /// Original CMS `SignedData` with independently accounted metadata and faults.
 #[derive(Debug)]
 pub struct SignedData<'a> {
-    parser: &'a Parser,
-    encoding: Encoding,
-    outer: u32,
-    version: u64,
-    required_version: u64,
-    algorithms: OwnedVec<AlgorithmIdentifier<'a>>,
-    algorithm_set: &'a [u8],
+    metadata: Metadata<'a>,
     content: Encapsulated<'a>,
-    choices: OwnedVec<CertificateChoice<'a>>,
-    certificates: OwnedVec<Certificate<'a>>,
-    certificate_field: Option<Span>,
-    revocations: OwnedVec<Element<'a>>,
-    revocation_field: Option<Span>,
-    signers: OwnedVec<SignerInfo<'a>>,
-    signer_set: Element<'a>,
-    faults: OwnedVec<Error>,
+    content_encoding: &'a [u8],
     element: Element<'a>,
 }
 
@@ -228,139 +219,66 @@ impl<'a> SignedData<'a> {
         let mut inside = parent
             .enter(element)
             .map_err(|error| Error::encoding(error, FIELD))?;
-        let execution = parent.execution();
-        let (version, version_element) = read_version(&mut inside)?;
-        let set = required(&mut inside, "signedData.digestAlgorithms")?;
-        let algorithms = catalogue(
-            &inside,
-            &set,
-            Tag::constructed(universal::SET),
-            "signedData.digestAlgorithms",
-            |members, entry| {
-                structured_pkix::algorithm::read(members, entry, "signedData.digestAlgorithms")
-                    .map_err(Error::pkix)
-            },
-        )?;
+        let version = read_version(&mut inside)?;
+        let prefix = metadata::Prefix::read(version, &mut inside)?;
         let content_element = required(&mut inside, "signedData.encapContentInfo")?;
         let content = Encapsulated::read(&inside, &content_element)?;
-        execution
-            .charge_work(content.kind().as_bytes().len() as u64)
-            .map_err(|reason| {
-                Error::resource(
-                    reason,
-                    "signedData.encapContentInfo.eContentType",
-                    content.span().start,
-                )
-            })?;
-        // RFC5652 §5.1 ladder, computed during the admitted schema traversal:
-        // 5 (other), 4 (v2 AC), 3 (v1 AC/v3 signer/non-data), otherwise 1.
-        // https://www.rfc-editor.org/rfc/rfc5652#section-5.1
-        let mut required_version = if content.kind() == oid::DATA { 1 } else { 3 };
-        let mut choices = parent.memory().vector();
-        let mut certificates = parent.memory().vector();
-        let mut revocations = parent.memory().vector();
-        let mut certificate_field = None;
-        let mut revocation_field = None;
-        let mut next = required(&mut inside, "signedData.signerInfos")?;
-        if next.tag() == Tag::context(true, 0) {
-            certificate_field = Some(next.span());
-            (choices, certificates) = read_certificates(
-                &inside,
-                &next,
-                &mut required_version,
-                "signedData.certificates",
-            )?;
-            next = required(&mut inside, "signedData.signerInfos")?;
-        }
-        if next.tag() == Tag::context(true, 1) {
-            revocation_field = Some(next.span());
-            revocations =
-                read_revocations(&inside, &next, &mut required_version, "signedData.crls")?;
-            next = required(&mut inside, "signedData.signerInfos")?;
-        }
-        let signers = catalogue(
-            &inside,
-            &next,
-            Tag::constructed(universal::SET),
-            "signedData.signerInfos",
-            |members, entry| {
-                let signer = SignerInfo::read(members, entry)?;
-                if signer.version() == 3 {
-                    required_version = required_version.max(3);
-                }
-                Ok(signer)
-            },
-        )?;
-        if !inside.is_empty() {
-            return Err(Error::schema(
-                ErrorCode::TrailingData,
-                FIELD,
-                inside.offset(),
-            ));
-        }
-        let faults = version_fault(&execution, version, required_version, &version_element)?;
+        let stated = metadata::Content {
+            kind: content.kind(),
+            kind_encoding: content.kind_encoding(),
+            detached: content.is_detached(),
+            span: content.span(),
+        };
         Ok(Self {
-            parser: parent.parser(),
-            encoding: parent.encoding(),
-            outer: inside.depth(),
-            version,
-            required_version,
-            algorithms,
-            algorithm_set: set.as_bytes(),
+            metadata: Metadata::read(prefix, stated, &mut inside, element.span())?,
             content,
-            choices,
-            certificates,
-            certificate_field,
-            revocations,
-            revocation_field,
-            signers,
-            signer_set: next,
-            faults,
+            content_encoding: content_element.as_bytes(),
             element: *element,
         })
     }
 
+    /// The catalogues, version facts and faults, as a ranged message gives them.
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata<'a> {
+        &self.metadata
+    }
     /// Declared version.
     #[must_use]
     pub fn version(&self) -> u64 {
-        self.version
+        self.metadata.version()
     }
     /// Original complete `SignedData` fields, with their actual first-read
     /// depth and source identity. Opening applies current and original Work.
     #[must_use]
     pub fn fields_source(&self) -> crate::signer::FieldsSource<'a> {
         crate::signer::FieldsSource {
-            parser: self.parser,
+            parser: self.metadata.parser(),
             data: self.element.contents(),
             base: self.element.contents_span().start,
-            encoding: self.encoding,
-            depth: self.outer,
+            encoding: self.metadata.encoding(),
+            depth: self.metadata.depth(),
             field: "signedData",
         }
     }
     /// Version independently required by the encoded choices.
     #[must_use]
     pub fn required_version(&self) -> u64 {
-        self.required_version
+        self.metadata.required_version()
     }
-    /// Original advertised digest algorithms; provider resolution is separate.
-    /// RFC5652 §§5.1, 5.3 permit zero entries and do not require recipients to
-    /// refuse an unlisted signer digest. These advertisements never replace the
-    /// original signer algorithm; stricter catalogue acceptance is caller policy.
-    /// <https://www.rfc-editor.org/rfc/rfc5652#section-5.1>
+    /// Original advertised digest algorithms, see [`Metadata::digest_algorithms`].
     #[must_use]
     pub fn digest_algorithms(&self) -> &[AlgorithmIdentifier<'a>] {
-        &self.algorithms
+        self.metadata.digest_algorithms()
     }
 
     pub(crate) fn algorithm_set_encoding(&self) -> &'a [u8] {
-        self.algorithm_set
+        self.metadata.algorithm_set_encoding()
     }
     /// First-read original `SignerInfos` SET, preserving BER lengths/EOC for
     /// complete-object evidence inputs. Its members remain this same model.
     #[must_use]
     pub fn signer_set_element(&self) -> Element<'a> {
-        self.signer_set
+        self.metadata.signer_set_element()
     }
     /// Original attached or absent content.
     #[must_use]
@@ -372,36 +290,31 @@ impl<'a> SignedData<'a> {
     /// distinguish this from the logical eContent octets (RFC5126 §6.4.1).
     #[must_use]
     pub fn encap_content_encoding(&self) -> &'a [u8] {
-        self.field_encoding(self.content.span())
+        self.content_encoding
     }
     /// Certificate choices in their original order.
     #[must_use]
     pub fn certificate_choices(&self) -> &[CertificateChoice<'a>] {
-        &self.choices
+        self.metadata.certificate_choices()
     }
     /// Parsed X.509 certificates, in the order referenced by X509 choices.
     #[must_use]
     pub fn certificates(&self) -> &[Certificate<'a>] {
-        &self.certificates
+        self.metadata.certificates()
     }
     /// Original presence of the certificate field, including an empty written set.
     #[must_use]
     pub fn certificate_field(&self) -> Option<Span> {
-        self.certificate_field
+        self.metadata.certificate_field()
     }
     /// Whole original optional certificate field, including its context tag.
     /// An absent field differs from a written empty set; bytes are borrowed.
     #[must_use]
     pub fn certificate_encoding(&self) -> Option<&'a [u8]> {
-        self.certificate_field.map(|span| self.field_encoding(span))
+        self.metadata.certificate_encoding()
     }
-    /// Opens an original non-X.509 certificate CHOICE under the current query.
-    ///
-    /// Preserves the original parser, encoding, location and certificate-set
-    /// depth. The current operation funds new work while original ceilings
-    /// remain active. An absent ordinal or X.509 index returns `None` after
-    /// metadata admission; parsed X.509 certificates have their own accessors.
-    /// No certificate is implicitly trusted or decoded by opening this reader.
+    /// Opens an original non-X.509 certificate CHOICE under the current query,
+    /// see [`Metadata::certificate_choice_reader_in`].
     pub fn certificate_choice_reader_in<'query>(
         &self,
         query: &Reader<'query>,
@@ -410,55 +323,25 @@ impl<'a> SignedData<'a> {
     where
         'a: 'query,
     {
-        const FIELD: &str = "signedData.certificates";
-        let at = self.certificate_field.unwrap_or(self.element.span()).start;
-        query
-            .execution()
-            .charge_work(1)
-            .map_err(|reason| Error::resource(reason, FIELD, at))?;
-        let entry = match self.choices.get(ordinal) {
-            Some(
-                CertificateChoice::Extended(entry)
-                | CertificateChoice::AttributeV1(entry)
-                | CertificateChoice::AttributeV2(entry)
-                | CertificateChoice::Other(entry),
-            ) => entry,
-            Some(CertificateChoice::X509(_)) | None => return Ok(None),
-        };
-        self.parser
-            .read_nested_query_in(
-                query,
-                entry.as_bytes(),
-                entry.span().start,
-                self.encoding,
-                self.outer,
-            )
-            .map(Some)
-            .map_err(|error| Error::encoding(error, FIELD))
+        self.metadata.certificate_choice_reader_in(query, ordinal)
     }
     /// Original presence of the revocation field, including an empty written set.
     #[must_use]
     pub fn revocation_field(&self) -> Option<Span> {
-        self.revocation_field
+        self.metadata.revocation_field()
     }
     /// Whole original optional revocation field, not assembled member bytes.
     #[must_use]
     pub fn revocation_encoding(&self) -> Option<&'a [u8]> {
-        self.revocation_field.map(|span| self.field_encoding(span))
+        self.metadata.revocation_encoding()
     }
     /// Original revocation choices, not implicitly authenticated or fetched.
     #[must_use]
     pub fn revocations(&self) -> &[Element<'a>] {
-        &self.revocations
+        self.metadata.revocations()
     }
-    /// Opens one original revocation CHOICE under the current query operation.
-    ///
-    /// The reader contains the whole original CRL or other-format CHOICE, not
-    /// its contents. Original parser, encoding, location and set-member depth
-    /// are preserved; the query may come from another document and pays all
-    /// new work/storage while both source and operation ceilings remain active.
-    /// No bytes are copied and no new parser or authentication is introduced.
-    /// An absent ordinal returns `None` only after paid metadata admission.
+    /// Opens one original revocation CHOICE under the current query operation,
+    /// see [`Metadata::revocation_reader_in`].
     pub fn revocation_reader_in<'query>(
         &self,
         query: &Reader<'query>,
@@ -467,62 +350,25 @@ impl<'a> SignedData<'a> {
     where
         'a: 'query,
     {
-        const FIELD: &str = "signedData.crls";
-        let at = self.revocation_field.unwrap_or(self.element.span()).start;
-        query
-            .execution()
-            .charge_work(1)
-            .map_err(|reason| Error::resource(reason, FIELD, at))?;
-        let Some(entry) = self.revocations.get(ordinal) else {
-            return Ok(None);
-        };
-        self.parser
-            .read_nested_query_in(
-                query,
-                entry.as_bytes(),
-                entry.span().start,
-                self.encoding,
-                self.outer,
-            )
-            .map(Some)
-            .map_err(|error| Error::encoding(error, FIELD))
+        self.metadata.revocation_reader_in(query, ordinal)
     }
     /// Independent signers in their original order, without an all-signers verdict.
     #[must_use]
     pub fn signers(&self) -> &[SignerInfo<'a>] {
-        &self.signers
+        self.metadata.signers()
     }
     /// Refuses a reader of another parser session.
     pub fn require_session(&self, parent: &Reader<'_>, field: &'static str) -> Result<()> {
-        if !core::ptr::eq(self.parser, parent.parser()) {
-            return Err(Error::pkix(structured_pkix::Error::new(
-                structured_pkix::ErrorCode::ForeignReader,
-                field,
-                self.element.span().start,
-            )));
-        }
-        Ok(())
+        self.metadata.require_session(parent, field)
     }
     /// Refuses a `SignerInfo` that is not one of these signers, by identity.
-    ///
-    /// Constant work: a reference to one of these signers lies inside their
-    /// storage, so an address range test replaces a scan of every signer.
     pub fn require_signer(&self, signer: &SignerInfo<'_>, field: &'static str) -> Result<()> {
-        let storage = self.signers.as_ptr_range();
-        let address = core::ptr::from_ref(signer).cast::<SignerInfo<'a>>();
-        if !storage.contains(&address) {
-            return Err(Error::schema(
-                ErrorCode::InvalidLocation,
-                field,
-                signer.span().start,
-            ));
-        }
-        Ok(())
+        self.metadata.require_signer(signer, field)
     }
     /// Readable document faults, retaining their allocation lifetime.
     #[must_use]
     pub fn faults(&self) -> &[Error] {
-        &self.faults
+        self.metadata.faults()
     }
     /// Original `SignedData` source range.
     #[must_use]
@@ -533,15 +379,6 @@ impl<'a> SignedData<'a> {
     #[must_use]
     pub fn as_bytes(&self) -> &'a [u8] {
         self.element.as_bytes()
-    }
-
-    fn field_encoding(&self, span: Span) -> &'a [u8] {
-        // Each saved field was produced inside this exact element. Its
-        // differences therefore fit the borrowed encoding's usize length.
-        let start = usize::try_from(span.start - self.element.span().start)
-            .expect("original field starts inside SignedData");
-        let length = usize::try_from(span.length).expect("original field length fits SignedData");
-        &self.element.as_bytes()[start..start + length]
     }
 }
 

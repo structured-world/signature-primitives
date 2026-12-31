@@ -37,29 +37,91 @@ fn frame_across_pages() {
     let mut bytes = [0; 4500];
     bytes[4095..4099].copy_from_slice(&[4, 0x82, 1, 0]);
     let source = Slice::new(&bytes, stamp(0).snapshot);
-    let mut window = Window::new(
-        &source,
-        source.stamp(),
-        Span {
-            start: 0,
-            length: 4500,
-        },
-        parser.execution_in(parser.memory()),
-    )
-    .unwrap();
-    let frame = finish(window.frame(4095, 4355, Encoding::Der, 1)).unwrap();
-    assert_eq!(
-        frame.header,
-        Span {
+    let frames = |length| {
+        // The window's pages start at the source's own, so 4095 ends one.
+        let bounds = Span {
             start: 4095,
-            length: 4
-        }
+            length,
+        };
+        let work = parser.execution_in(parser.memory());
+        let window = Window::new(&source, source.stamp(), bounds, work).unwrap();
+        FrameReader::new(window, Encoding::Der)
+    };
+    let mut whole = frames(260);
+    let frame = finish(whole.next("octets")).unwrap().unwrap();
+    assert_eq!(frame.start(), 4095);
+    assert_eq!(
+        frame.contents(),
+        Some(Span {
+            start: 4099,
+            length: 256
+        })
     );
-    assert_eq!(frame.length, crate::Length::Definite(256));
-    assert!(matches!(
-        finish(window.frame(4095, 4354, Encoding::Der, 1)),
-        Err(FrameError::Encoding(crate::ErrorCode::UnexpectedEnd, 4095))
-    ));
+    finish(whole.skip(frame)).unwrap();
+    assert!(finish(whole.leave("octets")).unwrap());
+    let Err(FrameError::Encoding { source, context }) = finish(frames(259).next("octets")) else {
+        panic!("contents past the enclosing region")
+    };
+    assert_eq!(source.code(), crate::ErrorCode::UnexpectedEnd);
+    assert_eq!((source.offset(), context), (4095, "octets"));
+}
+
+// A fragment held from deep inside a document must be read as if in place,
+// whether its container states a length or runs to end-of-contents octets.
+#[test]
+fn held_fragments_keep_their_place_in_the_document() {
+    let bytes = [
+        0x30, 0x80, 5, 0, 0x30, 0x80, 2, 1, 1, 0x30, 0x80, 4, 0, 0, 0, 2, 1, 3, 0, 0, 5, 0, 0, 0,
+    ];
+    let parser = Parser::new(
+        Encoding::Ber,
+        Limits::default(),
+        Memory::new(Arc::new(MemoryAccount::new(8192, 100_000))),
+    );
+    let source = Slice::new(&bytes, stamp(0).snapshot);
+    let bounds = Span {
+        start: 0,
+        length: bytes.len() as u64,
+    };
+    let work = parser.execution_in(parser.memory());
+    let window = Window::new(&source, source.stamp(), bounds, work).unwrap();
+    let mut frames = FrameReader::new(window, Encoding::Ber);
+    let sequence = crate::Tag::constructed(crate::universal::SEQUENCE);
+    let outer = finish(frames.expect(sequence, "outer")).unwrap();
+    frames.enter(outer, "outer").unwrap();
+    let null = finish(frames.next("null")).unwrap().unwrap();
+    finish(frames.skip(null)).unwrap();
+    let inner = finish(frames.expect(sequence, "inner")).unwrap();
+    frames.enter(inner, "inner").unwrap();
+    let first = finish(frames.next("first")).unwrap().unwrap();
+    finish(frames.skip(first)).unwrap();
+    let rest = finish(frames.take_rest("rest")).unwrap();
+    assert!(finish(frames.leave("inner")).unwrap());
+    assert!(!finish(frames.leave("outer")).unwrap(), "a NULL is left");
+
+    let mut resident = parser.read(&bytes, 0).unwrap();
+    let outer = resident.next_element().unwrap().unwrap();
+    let mut resident = resident.enter(&outer).unwrap();
+    resident.next_element().unwrap();
+    let inner = resident.next_element().unwrap().unwrap();
+    let mut resident = resident.enter(&inner).unwrap();
+    resident.next_element().unwrap();
+    let mut held = rest.reader(&parser).unwrap();
+    assert_eq!(held.depth(), resident.depth());
+    for _ in 0..2 {
+        let expected = resident.next_element().unwrap().unwrap();
+        let element = held.next_element().unwrap().unwrap();
+        assert_eq!(
+            alloc::format!("{element:?}"),
+            alloc::format!("{expected:?}")
+        );
+        let code = crate::ErrorCode::UnexpectedTag;
+        assert_eq!(
+            held.fail_under(code, &element).path().indices(),
+            resident.fail_under(code, &expected).path().indices()
+        );
+    }
+    assert!(held.is_empty() && resident.is_empty());
 }
 
 fn stamp(length: u64) -> Stamp<u64, u64> {

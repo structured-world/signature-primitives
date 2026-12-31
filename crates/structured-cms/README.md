@@ -32,6 +32,23 @@ insertion. It uses the retained provider output, without hashing the
 original payload again. The caller chooses a fresh nonce and handles
 trust, path restrictions, clock policy and validation-material selection.
 
+## Reading signed data without holding its content
+
+`signed::ranged::Message::read` reads one message from an asynchronous
+`structured_asn1::range::RangeSource`, such as a browser `File` or a remote
+object. It holds the version, algorithms, certificates, revocations and signers,
+and reads only the headers of the content, so memory follows the metadata and
+not the file. `metadata` returns the `signed::Metadata` that `SignedData` also
+gives for a resident message: the same signer models, faults, original offsets
+and limits. `reader` is the same-session reader that the checks over it take.
+
+`payload` is absent for detached content. Otherwise it is an `AsyncSource` that
+replays the content octets into a digest or verification batch. Choose the read
+size with `paged`. The source's stamp is pinned by `Message::read`: a source that
+has changed since fails both the read and every replay. `Error` separates source
+failures, malformed messages with resource refusals, and a stopped receiver.
+Dropping a future cancels it and releases what it held.
+
 ## Constructing timestamp requests
 
 `timestamp::NewRequest::encode_der` encodes an RFC3161 request over an original

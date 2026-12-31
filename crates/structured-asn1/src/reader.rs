@@ -213,6 +213,58 @@ impl Parser {
         Ok(reader)
     }
 
+    /// Reads elements held apart from the rest of their document, exactly as a
+    /// reader that had descended to them would.
+    ///
+    /// `path` names the containers around them, outermost first, and `index`
+    /// their first element's position in the innermost one. Offsets, depth,
+    /// indices and diagnostics are then those of the whole document.
+    ///
+    /// # Errors
+    ///
+    /// The depth, work or memory ceiling, and what [`Parser::read`] refuses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use structured_asn1::{Parser, memory::{Memory, MemoryAccount}};
+    /// let parser = Parser::der(Memory::new(Arc::new(MemoryAccount::new(1024, 1024))));
+    /// // The third element of the document's outer container, found at 900.
+    /// let mut reader = parser.read_fragment(&[2, 1, 7], 900, &[0], 2)?;
+    /// let element = reader.next_element()?.unwrap();
+    /// assert_eq!((element.index(), element.span().start, reader.depth()), (2, 900, 1));
+    /// assert_eq!(reader.fail_under(structured_asn1::ErrorCode::UnexpectedTag, &element)
+    ///     .path().indices(), [0, 2]);
+    /// # Ok::<(), structured_asn1::Error>(())
+    /// ```
+    pub fn read_fragment<'a>(
+        &'a self,
+        data: &'a [u8],
+        base: u64,
+        path: &[u32],
+        index: u32,
+    ) -> Result<Reader<'a>> {
+        // A path that does not fit the depth type is deeper than any ceiling.
+        let depth = u32::try_from(path.len()).ok();
+        let mut reader = self.read_depth_in(data, base, self.encoding, depth, self.memory())?;
+        reader.path = Path::collect(
+            path.iter().copied(),
+            path.len(),
+            BudgetView::root(&self.budget),
+            self.memory(),
+        )
+        .map_err(|reason| Error::resource(reason, base))?;
+        reader.next_index = index;
+        Ok(reader)
+    }
+
+    /// The encoding this parser was built for.
+    #[must_use]
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
     /// Reads an original source window under the current query's ceilings.
     ///
     /// The original parser, encoding, offsets and inherited depth remain the
@@ -1130,6 +1182,7 @@ pub(crate) struct Header {
     pub(crate) tag: Tag,
     pub(crate) length: Length,
     start: u64,
+    /// Octets of the identifier and length together.
     pub(crate) len: usize,
 }
 

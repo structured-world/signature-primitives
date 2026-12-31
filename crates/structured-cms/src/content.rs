@@ -127,6 +127,18 @@ impl<'a> ContentInfo<'a> {
     }
 }
 
+/// Reads `eContentType` with its original element.
+pub(crate) fn read_kind<'a>(inside: &mut Reader<'a>) -> Result<(Oid<'a>, Element<'a>)> {
+    const KIND: &str = "signedData.encapContentInfo.eContentType";
+    let element = inside
+        .expect(Tag::primitive(universal::OID))
+        .map_err(|error| Error::encoding(error, KIND))?;
+    let kind = inside
+        .oid(&element)
+        .map_err(|error| Error::encoding(error, KIND))?;
+    Ok((kind, element))
+}
+
 /// Attached or absent encapsulated content (RFC 5652 §5.2).
 #[derive(Debug)]
 pub struct Encapsulated<'a> {
@@ -143,7 +155,6 @@ impl<'a> Encapsulated<'a> {
     /// value, and no caller-supplied payload silently replaces attached bytes.
     pub fn read(parent: &Reader<'a>, element: &Element<'a>) -> Result<Self> {
         const FIELD: &str = "signedData.encapContentInfo";
-        const KIND: &str = "signedData.encapContentInfo.eContentType";
         if element.tag() != Tag::constructed(universal::SEQUENCE) {
             return Err(Error::schema(
                 ErrorCode::UnexpectedTag,
@@ -154,12 +165,7 @@ impl<'a> Encapsulated<'a> {
         let mut inside = parent
             .enter(element)
             .map_err(|error| Error::encoding(error, FIELD))?;
-        let kind_element = inside
-            .expect(Tag::primitive(universal::OID))
-            .map_err(|error| Error::encoding(error, KIND))?;
-        let kind = inside
-            .oid(&kind_element)
-            .map_err(|error| Error::encoding(error, KIND))?;
+        let (kind, kind_element) = read_kind(&mut inside)?;
         let content = if let Some(wrapper) = inside
             .next_element()
             .map_err(|error| Error::encoding(error, FIELD))?

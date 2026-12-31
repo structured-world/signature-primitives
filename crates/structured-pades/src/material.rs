@@ -257,6 +257,7 @@ pub struct Validation<'s, D, G> {
     stamp: Stamp<D, G>,
     revision: usize,
     present: bool,
+    dss_count: usize,
     items: OwnedVec<Item<'s>, Memory>,
     vri: OwnedVec<Vri, Memory>,
     vri_names: OwnedMap<vri::Name, usize, Memory>,
@@ -264,6 +265,9 @@ pub struct Validation<'s, D, G> {
 }
 
 impl<D: Copy + Eq, G: Copy + Eq> Validation<'_, D, G> {
+    pub(crate) fn dss_items(&self) -> &[Item<'_>] {
+        &self.items[..self.dss_count]
+    }
     /// Immutable source identity of all retained material occurrences.
     #[must_use]
     pub fn stamp(&self) -> Stamp<D, G> {
@@ -345,9 +349,11 @@ impl<'s, S: RangeSource> Document<'s, S> {
         let mut vri = work.vector();
         let mut vri_names = work.map();
         let mut incorporated = true;
+        let mut dss_count = 0;
         if let Some(dss) = dss {
             type_name(self, &dss, dss.value.root, b"DSS", &work).await?;
             self.dss_items(revision, &dss, &mut items, &work).await?;
+            dss_count = items.len();
             let membership =
                 membership::Membership::new(&items, dss.value.root().location(), &work)?;
             if let Some(index_owner) = self.select(dss, b"VRI", &work).await? {
@@ -421,6 +427,7 @@ impl<'s, S: RangeSource> Document<'s, S> {
             stamp: self.stamp,
             revision,
             present,
+            dss_count,
             items: items.into_owned(),
             vri: vri.into_owned(),
             vri_names: vri_names.into_owned(),

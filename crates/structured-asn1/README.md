@@ -133,6 +133,15 @@ source unchanged. Dropping a partial iterator drops its remaining values;
 forgetting one can leak values but does not refund the retained allocation.
 Element destructors remain responsible for their own arbitrary work.
 
+## Reading by range
+
+`range::RangeSource` supplies original octets asynchronously, and `range::Window`
+holds one page of them over a pinned source stamp. `range::FrameReader` walks
+BER/DER elements through a window, holding their headers only. `take` and
+`take_rest` keep chosen elements as a `range::Fragment`, whose `reader` reads them
+at their original offsets, depth, path and element indices. Large contents are
+skipped by length or streamed through the window.
+
 ## Incremental digest contract
 
 `digest::Digest<'a>` is the one execution contract a consumer implements over

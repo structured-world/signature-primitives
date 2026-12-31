@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.6](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.35.5...structured-pades-v0.35.6) - 2026-12-28
+
+### Fixed
+
+- *(ltv)* select current service at a tied start ([#468](https://github.com/structured-world/signature-primitives/pull/468))
+
+## [0.35.5](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.35.4...structured-pades-v0.35.5) - 2026-12-28
+
+### Added
+
+- *(ltv)* determine QC and QSCD status ([#465](https://github.com/structured-world/signature-primitives/pull/465))
+
+## [0.35.4](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.35.3...structured-pades-v0.35.4) - 2026-12-28
+
+### Added
+
+- *(ltv)* map validation report objects ([#462](https://github.com/structured-world/signature-primitives/pull/462))
+
+## [0.35.3](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.35.2...structured-pades-v0.35.3) - 2026-12-28
+
+### Added
+
+- *(xades)* project trusted-list criteria ([#459](https://github.com/structured-world/signature-primitives/pull/459))
+
+## [0.35.2](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.35.1...structured-pades-v0.35.2) - 2026-12-27
+
+### Added
+
+- *(ltv)* prepare qualified evidence lookup ([#456](https://github.com/structured-world/signature-primitives/pull/456))
+
+## [0.35.1](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.35.0...structured-pades-v0.35.1) - 2026-12-27
+
+### Added
+
+- *(ltv)* assess qualified signatures and seals ([#453](https://github.com/structured-world/signature-primitives/pull/453))
+
+## [0.35.0](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.34.9...structured-pades-v0.35.0) - 2026-12-27
+
+### Added
+
+- *(pades)* sign and renew PDF revisions ([#450](https://github.com/structured-world/signature-primitives/pull/450))
+
+## [0.34.9](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.34.8...structured-pades-v0.34.9) - 2026-12-27
+
+### Added
+
+- *(cades)* produce and renew CMS signatures ([#447](https://github.com/structured-world/signature-primitives/pull/447))
+
 ## [0.34.8](https://github.com/structured-world/signature-primitives/compare/structured-pades-v0.34.7...structured-pades-v0.34.8) - 2026-12-27
 
 ### Added

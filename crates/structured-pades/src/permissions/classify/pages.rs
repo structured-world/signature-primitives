@@ -438,6 +438,22 @@ impl<S: RangeSource> Document<'_, S> {
                 return Ok(Outcome::Indeterminate);
             };
             let old_value = before.value(previous, work)?;
+            // A signed widget can reach the updated catalog through
+            // FieldMDP Data. Compare its signature as a field value and
+            // keep the separate appearance and page bindings intact.
+            if current.is_signature()
+                && let (Some(a), Some(b)) = (old_value, value)
+                && a.direct().location() == b.direct().location()
+                && self.same_field_value(a, b, true, work).await?
+                && self
+                    .same_optional(old.get(b"AP", work)?, new.get(b"AP", work)?, work)
+                    .await?
+                && self
+                    .same_optional(old.get(b"AS", work)?, new.get(b"AS", work)?, work)
+                    .await?
+            {
+                return Ok(Outcome::Permitted);
+            }
             if self.same_optional(old_value, value, work).await? {
                 return Ok(Outcome::Forbidden);
             }

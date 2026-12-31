@@ -25,6 +25,7 @@ pub struct Field<'g, 's, D, G> {
     pub(crate) object: GraphObject<'g, 's, D, G>,
     pub(crate) name: OwnedText,
     pub(crate) signature: bool,
+    pub(crate) terminal: bool,
     pub(crate) parent: Option<usize>,
 }
 
@@ -355,6 +356,7 @@ impl<'s, S: RangeSource> Document<'s, S> {
             object,
             name: name.into_owned(),
             signature,
+            terminal: true,
             parent,
         }))
     }
@@ -410,6 +412,11 @@ impl<'s, S: RangeSource> Document<'s, S> {
                 at += 1;
                 continue;
             };
+            // ISO 32000-1 §12.7.3.1, Table 220. A widget without a field
+            // dictionary does not make its parent a nonterminal field.
+            if let Some(parent) = field.parent {
+                values[parent].terminal = false;
+            }
             let signature = field.signature;
             let ordinal = values.len();
             if let Some(kids) = object.get(b"Kids", &work)? {

@@ -752,6 +752,16 @@ impl<'s, S: RangeSource> Document<'s, S> {
         self.history.get(ordinal).map(|entry| entry.facts)
     }
 
+    pub(crate) fn trailer(&self) -> (&Arena<Memory>, NodeId) {
+        (
+            &self.arena,
+            self.history
+                .last()
+                .expect("parsed document has a revision")
+                .trailer,
+        )
+    }
+
     pub(crate) async fn root<W: Work>(
         &self,
         revision: usize,

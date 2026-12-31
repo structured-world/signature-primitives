@@ -26,6 +26,16 @@ opaque extension payloads and their original Critical flag preserved. Edition
 and scheme acceptance, datatype conversion, extension evaluation, trust
 bootstrap, acquisition and persistence belong to the caller.
 
+Use `trusted_list::qualification::read` for the qualification trees of
+ETSI TS 119 612 V2.4.1 §5.5.9.2. It uses the same authenticated traversal and
+returns one tree per original element, with its service instance, extension,
+criticality and qualifier URIs. Children precede their parent and the last
+condition is the root. Each identifier set requires all its members. An
+unknown criterion stays in its original position, including under `none`.
+Overlapping key-usage masks cannot match any certificate. Apply the rules
+to the certificate and handle critical extensions as a whole before using
+the qualifiers. The tree alone establishes neither trust nor qualification.
+
 Use `trusted_list::profile::check` for ETSI TS 119 612 V2.4.1 clauses B.1.0
 and B.1.1. It checks the original direct Signature and exact list Reference,
 the enveloped-signature then exclusive C14N transforms, and exclusive `SignedInfo`

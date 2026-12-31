@@ -1,6 +1,13 @@
 //! Release-mode microbenchmarks for common validation operations.
 //! Run with `cargo bench -p structured-ltv --bench pipelines`.
 
+#[path = "../tests/support/qualified.rs"]
+mod fixture;
+#[path = "../tests/support/report.rs"]
+mod report_fixture;
+#[path = "../tests/support/trusted_list.rs"]
+mod trust_fixture;
+
 use sha2::{Digest as _, Sha256};
 use std::{hint::black_box, sync::Arc, time::Instant as Clock};
 use structured_asn1::{
@@ -23,15 +30,27 @@ use structured_ltv::{
 use structured_pkix::{crl::CertificateList, temporal::Instant};
 
 fn measure(label: &str, iterations: u32, mut operation: impl FnMut()) {
+    measure_with_setup(label, iterations, || (), |()| operation());
+}
+
+// Prepare consumed inputs outside the timed interval, once per batch.
+fn measure_with_setup<T>(
+    label: &str,
+    iterations: u32,
+    mut setup: impl FnMut() -> T,
+    mut operation: impl FnMut(&mut T),
+) {
     const SAMPLES: usize = 61;
+    let mut warmup = setup();
     for _ in 0..iterations {
-        operation();
+        operation(&mut warmup);
     }
     let mut samples = [0.0; SAMPLES];
     for sample in &mut samples {
+        let mut batch = setup();
         let start = Clock::now();
         for _ in 0..iterations {
-            operation();
+            operation(&mut batch);
         }
         *sample = start.elapsed().as_secs_f64() * 1e9 / f64::from(iterations);
     }
@@ -279,11 +298,325 @@ fn validate_paths(memory: &Memory) {
     }
 }
 
+fn measure_prepared(
+    memory: &Memory,
+    inputs: &structured_ltv::validation::long_term::Inputs<'_>,
+    evidence: &structured_ltv::validation::qualified::Evidence<'_>,
+) {
+    use structured_ltv::validation::qualified::{Profile, prepare};
+    let profile = Profile::RealTimeRequired;
+    let policy = fixture::POLICY;
+    let start = || {
+        prepare(
+            black_box(profile),
+            black_box(inputs),
+            black_box(evidence.certificate),
+            black_box(policy),
+            memory,
+        )
+        .unwrap()
+    };
+    measure("qualified/prepare", 4096, || {
+        black_box(start());
+    });
+    let prepared = start();
+    measure("qualified/Prepared::lookup", 32_768, || {
+        black_box(black_box(&prepared).lookup());
+    });
+    measure_with_setup(
+        "qualified/Prepared::finish",
+        4096,
+        || (0..4096).map(|_| start()).collect::<Vec<_>>().into_iter(),
+        |batch| {
+            black_box(
+                black_box(batch.next().unwrap())
+                    .finish(black_box(evidence))
+                    .unwrap(),
+            );
+        },
+    );
+    measure("qualified/prepare-lookup-finish", 4096, || {
+        let prepared = start();
+        black_box(prepared.lookup());
+        black_box(prepared.finish(black_box(evidence)).unwrap());
+    });
+}
+
+fn qualified_signatures(memory: &Memory) {
+    use structured_ltv::validation::{
+        long_term::Proof,
+        qualified::{CertificatePurpose, Outcome, Profile, Qualified, assess},
+    };
+    use structured_pkix::temporal::{LeapTable, Transition};
+
+    let profile = Profile::RealTimeRequired;
+    let policy = fixture::POLICY;
+    measure("qualified/Profile::oid", 32_768, || {
+        black_box(black_box(profile).oid());
+    });
+    measure("qualified/Profile::max_freshness_seconds", 32_768, || {
+        black_box(black_box(profile).max_freshness_seconds());
+    });
+    measure("qualified/Profile::requirements", 32_768, || {
+        black_box(black_box(profile).requirements(black_box(policy)));
+    });
+    measure("qualified/Qualified::oid", 32_768, || {
+        black_box(black_box(Qualified::Seal).oid());
+    });
+    let entries = [Transition::new(1_483_228_800, 1)];
+    let utc = LeapTable::new(0, 1_500_000_000, &entries).unwrap();
+    measure("temporal/LeapTable::elapsed_nanos", 32_768, || {
+        black_box(
+            utc.elapsed_nanos(black_box(fixture::BEST), black_box(fixture::NOW))
+                .unwrap(),
+        );
+    });
+    let facts = fixture::facts();
+    let mut inputs = fixture::inputs(&facts);
+    let mut evidence = fixture::evidence(&utc);
+    measure_prepared(memory, &inputs, &evidence);
+    let proofs = [Proof {
+        object: inputs.signature.value,
+        at: fixture::BEST,
+    }];
+    for (label, profile, expected, historical) in [
+        (
+            "qualified/assess/QES",
+            profile,
+            Some(Qualified::Signature),
+            false,
+        ),
+        (
+            "qualified/assess/QSeal",
+            Profile::RealTimeNotRequired,
+            Some(Qualified::Seal),
+            false,
+        ),
+        (
+            "qualified/assess/long-term",
+            profile,
+            Some(Qualified::Seal),
+            true,
+        ),
+        ("qualified/assess/missing-QC", profile, None, false),
+    ] {
+        match expected {
+            Some(Qualified::Signature) => {}
+            Some(Qualified::Seal) => {
+                evidence.qc.as_mut().unwrap().result =
+                    structured_ltv::validation::qualified::Process::Passed(
+                        CertificatePurpose::Seal,
+                    );
+            }
+            None => evidence.qc = None,
+        }
+        inputs.has_long_term_attributes = historical;
+        inputs.require_long_term_attributes = historical;
+        inputs.initial = if historical { &proofs } else { &[] };
+        let run = || {
+            assess(
+                black_box(profile),
+                black_box(&inputs),
+                black_box(&evidence),
+                black_box(policy),
+                memory,
+            )
+            .unwrap()
+        };
+        let outcome = run().outcome;
+        match expected {
+            Some(kind) => assert_eq!(outcome, Outcome::Suitable(kind)),
+            None => assert!(matches!(outcome, Outcome::Indeterminate(_))),
+        }
+        measure(label, 4096, || {
+            black_box(run());
+        });
+    }
+}
+
+fn validation_report(memory: &Memory) {
+    use report_fixture::{CERT, CERTIFICATE, LINK, LIST, SECOND, SIGNATURE, TOKEN, source};
+    use std::fmt::Write as _;
+    use structured_ltv::{
+        report::{
+            Kind, Object, Origin, Reference, Signature, build, revocation_reason, status,
+            sub_indication,
+        },
+        validation::{SubIndication, long_term::Decision},
+    };
+    use structured_pkix::crl::Reason;
+
+    let objects = [
+        CERTIFICATE,
+        LIST,
+        TOKEN,
+        Object {
+            source: source(2, 1, 1),
+            ..CERTIFICATE
+        },
+    ];
+    let signatures = [
+        SIGNATURE,
+        Signature {
+            source: SECOND,
+            ..SIGNATURE
+        },
+    ];
+    let links = [
+        LINK,
+        Reference {
+            from: SECOND,
+            targets: &[objects[3].source],
+            ..LINK
+        },
+    ];
+    let make = || {
+        build(
+            black_box(&objects),
+            black_box(&signatures),
+            black_box(&links),
+            memory,
+        )
+        .unwrap()
+    };
+    let report = make();
+    assert_eq!(report.objects().len(), 3);
+    measure("report/build/two-signatures", 1024, || {
+        black_box(make());
+    });
+    let repeated: [Object<'_>; 64] = core::array::from_fn(|i| Object {
+        source: source(3, 1, i),
+        ..CERTIFICATE
+    });
+    measure("report/build/64-repeated", 128, || {
+        black_box(build(black_box(&repeated), &signatures, &[], memory).unwrap());
+    });
+    measure("report/objects", 32_768, || {
+        black_box(black_box(&report).objects());
+    });
+    measure("report/occurrences", 32_768, || {
+        black_box(black_box(&report).occurrences());
+    });
+    measure("report/signatures", 32_768, || {
+        black_box(black_box(&report).signatures());
+    });
+    measure("report/links", 32_768, || {
+        black_box(black_box(&report).links());
+    });
+    measure("report/targets", 32_768, || {
+        black_box(black_box(&report).targets(black_box(1)));
+    });
+    measure("report/id", 4096, || {
+        black_box(report.id(black_box(CERT), memory).unwrap());
+    });
+    let mut buffer = String::with_capacity(32);
+    let id = report.objects()[0].id;
+    measure("report/Id::fmt", 4096, || {
+        buffer.clear();
+        write!(&mut buffer, "{}", black_box(id)).unwrap();
+        black_box(&buffer);
+    });
+    measure("report/Kind::uri", 32_768, || {
+        black_box(black_box(Kind::Ocsp).uri());
+    });
+    measure("report/Origin::uri", 32_768, || {
+        black_box(black_box(Origin::Validation).uri());
+    });
+    let sub = SubIndication::TryLater;
+    measure("report/status", 32_768, || {
+        black_box(status(black_box(Decision::Finding(sub)), black_box(false)));
+    });
+    measure("report/sub_indication", 32_768, || {
+        black_box(sub_indication(black_box(sub)));
+    });
+    measure("report/revocation_reason", 32_768, || {
+        black_box(revocation_reason(black_box(Reason::KeyCompromise)));
+    });
+}
+
+fn trusted_lists(memory: &Memory) {
+    use structured_ltv::validation::trusted_list::{
+        CA_QC, CertificateFacts, Entry, List, Rule, State, applies, determine, services,
+    };
+    use structured_pkix::{Certificate, oid};
+    use trust_fixture::{BEST, CERT, CONDITIONS, ENTRY, FACTS, LOOKUP, STATE, certificate};
+
+    let bytes = certificate(oid::QCT_ESIGN.as_bytes());
+    let parser = Parser::new(
+        Encoding::Der,
+        Limits {
+            max_work: u64::MAX,
+            ..Limits::default()
+        },
+        memory.clone(),
+    );
+    let cert = Certificate::read(&parser, &bytes, 0).unwrap();
+    let statements = cert
+        .tbs()
+        .extensions()
+        .qc_statements(memory)
+        .unwrap()
+        .unwrap();
+    measure("pkix/types-with-count", 2048, || {
+        black_box(black_box(&statements).types_with_count(memory).unwrap());
+    });
+    measure("trusted-list/read", 512, || {
+        black_box(CertificateFacts::read(CERT, black_box(&cert), memory).unwrap());
+    });
+    let decoded = CertificateFacts::read(CERT, &cert, memory).unwrap();
+    measure("trusted-list/facts", 8192, || {
+        black_box(black_box(&decoded).facts());
+    });
+    let facts = decoded.facts();
+    measure("trusted-list/applies", 4096, || {
+        black_box(applies(black_box(CONDITIONS), &facts, memory).unwrap());
+    });
+    let rules = [Rule {
+        source: STATE.source,
+        critical: false,
+        conditions: CONDITIONS,
+        qualifiers: &["http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/QCWithQSCD"],
+    }];
+    let entries = [Entry {
+        current: State {
+            start: BEST,
+            qualifications: &rules,
+            ..STATE
+        },
+        history: &[STATE],
+        ..ENTRY
+    }];
+    let list = List {
+        country: "EL",
+        entries: &entries,
+    };
+    measure("trusted-list/services", 4096, || {
+        black_box(services(black_box(&list), CERT, CA_QC, BEST, memory).unwrap());
+    });
+    let found = services(&list, CERT, CA_QC, BEST, memory).unwrap();
+    measure("trusted-list/select", 8192, || {
+        black_box(black_box(&found).select(LOOKUP.path, memory).unwrap());
+    });
+    measure("trusted-list/determine/two-instants", 1024, || {
+        black_box(determine(black_box(&list), &facts, LOOKUP, memory).unwrap());
+    });
+    let same = structured_ltv::validation::qualified::Lookup {
+        best_signature_time: FACTS.not_before,
+        ..LOOKUP
+    };
+    measure("trusted-list/determine/same-instant", 2048, || {
+        black_box(determine(black_box(&list), &facts, same, memory).unwrap());
+    });
+}
+
 fn main() {
     let memory = Memory::new(Arc::new(MemoryAccount::new(1 << 24, usize::MAX)));
+    trusted_lists(&memory);
     lengths(&memory);
     crl_access(&memory);
     validate_paths(&memory);
+    qualified_signatures(&memory);
+    validation_report(&memory);
     digest_batches(&memory);
     digest_single(&memory);
 }

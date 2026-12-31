@@ -15,13 +15,42 @@ Classic, stream and hybrid cross references, object streams, incremental updates
 and linearized files use the same resolver. Structural stream decoding includes
 Flate, LZW, ASCIIHex, ASCII85, RunLength, TIFF and PNG predictors. Unsupported
 filters, external stream acquisition and encrypted input report typed capability
-errors. This is a signature mechanism, with no renderer or document writer.
+errors. The producer writes incremental signature and validation updates.
 
 All document-derived storage and work use the shared fallible execution contract.
 Retained allocation charges follow their owners; each new query also admits work
 against its current operation and original source. Caller limits only tighten
 the absolute depth ceiling. Source failures, changed snapshots, resource refusal,
 ambiguous syntax and unsupported capabilities are distinct outcomes.
+
+## Incremental production
+
+1. Read the original snapshot. Call `Document::prepare_signature` with an
+   empty terminal signature field or a new top-level name, explicit UTC PDF time,
+   DER byte reservation and a `produce::PdfSigner`. The two final ranges
+   are hashed in order without joining the original file. Sign the returned
+   universal SET and call `PendingSignature::finish` with the selected
+   provider and original signature algorithm reader. The detached CMS
+   contains one signer and the ESS certificate binding. The claimed time
+   belongs in PDF /M. An existing field's Lock selection becomes a signed
+   FieldMDP transform. Mandatory seed constraints outside this profile
+   return an unsupported capability error.
+2. Append only `Increment::as_bytes()` if the original snapshot still equals
+   `Increment::base()`. Reopen the result under a fresh generation. A short
+   reservation requires a new preparation and signature because the ranges
+   change. The caller owns atomic publication and request association.
+3. Use `add_material` with the validation set and optional signature VRI.
+   The caller selects the authenticated certificate, CRL and OCSP evidence.
+   For a document timestamp, use `prepare_timestamp` with a fresh nonce and
+   an imprint identifier and reader from this PDF session. Submit the DER
+   request and pass the response, selected TSA certificate and UTC corrections
+   to `PendingTimestamp::finish`. For renewal, reopen the new snapshot and
+   add any missing material for the preceding actors before the next request.
+
+The caller establishes trust, time, validation completeness and the resulting
+baseline level. Run `cargo bench -p structured-pades --bench production` for
+native timing samples including verification, excluding external signing and
+transport. `interop-tests` uses qpdf and OpenSSL as independent test oracles.
 
 ## Validation flow
 

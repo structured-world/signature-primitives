@@ -4,6 +4,7 @@
 //! and never bytes from the document: these values travel into diagnostics
 //! that leave the device when somebody sends feedback.
 
+use crate::limits::BudgetView;
 use crate::memory::{Memory, MemoryError, OwnedVec};
 use core::fmt;
 
@@ -185,6 +186,25 @@ impl Path {
             copy.indices = Some(owned);
         }
         Ok(copy)
+    }
+
+    /// Builds a path from the indices of the containers entered so far, admitted
+    /// like a reader's own path: local work first, then the account's storage.
+    pub(crate) fn collect(
+        indices: impl Iterator<Item = u32>,
+        count: usize,
+        budget: BudgetView<'_>,
+        memory: &Memory,
+    ) -> core::result::Result<Self, MemoryError> {
+        let root = Self::default();
+        budget
+            .local_work(root.copy_work(count)?)
+            .map_err(|_| MemoryError::WorkExceeded)?;
+        let mut path = root.try_copy_with_room(memory, count)?;
+        for index in indices {
+            path.push(memory, index)?;
+        }
+        Ok(path)
     }
 
     /// Pre-admission for copying this path and appending scalar indices.

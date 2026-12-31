@@ -1,5 +1,54 @@
 # structured-cms
 
+## Producing signed data
+
+`produce::prepare` takes a parsed signer certificate, a DER signature
+identifier, a digest and optional signing time. It hashes attached or
+detached id-data and the complete certificate. For a detached stream use
+`prepare_detached`. It reads to EOF once and retains no payload bytes.
+Pass `Prepared::signing_input()` to the external signer. It returns the
+universal DER SET over which the signature is made. Use `Prepared::finish`
+or `finish_into` with the selected provider and the original signature
+identifier's reader to verify the response before assembly. The provider
+receives the SET or its prehash, according to its signature mode. A mismatch
+leaves the destination untouched. No detached source is read again. The
+caller associates the response with its request when signing inputs coincide.
+For explicitly unchecked assembly, `Prepared::assemble`
+consumes the result and writes the implicit signed-attributes tag, original
+certificate and any attached content into one accounted output.
+For a reusable, caller-funded buffer use `Prepared::assemble_into`. On a
+short buffer it reports the exact required length without changing the
+buffer or consuming the prepared input. Retry without hashing again.
+The caller supplies the corresponding key and CMS signature encoding.
+
+`produce::Augmentation` selects an actual signer of an original message.
+It preserves the original signed fields, parallel signers and each existing
+material occurrence. `signature_timestamp` and `archive_timestamp` return
+a pending `Stamp`. For an archive with a detached stream use
+`archive_timestamp_detached`. Send `request()` to the TSA and parse the
+reply as a `timestamp::Response`. `finish` checks the original request,
+selected TSA certificate, ESS, purpose, signature and imprint before
+insertion. It uses the retained provider output, without hashing the
+original payload again. The caller chooses a fresh nonce and handles
+trust, path restrictions, clock policy and validation-material selection.
+
+## Reading signed data without holding its content
+
+`signed::ranged::Message::read` reads one message from an asynchronous
+`structured_asn1::range::RangeSource`, such as a browser `File` or a remote
+object. It holds the version, algorithms, certificates, revocations and signers,
+and reads only the headers of the content, so memory follows the metadata and
+not the file. `metadata` returns the `signed::Metadata` that `SignedData` also
+gives for a resident message: the same signer models, faults, original offsets
+and limits. `reader` is the same-session reader that the checks over it take.
+
+`payload` is absent for detached content. Otherwise it is an `AsyncSource` that
+replays the content octets into a digest or verification batch. Choose the read
+size with `paged`. The source's stamp is pinned by `Message::read`: a source that
+has changed since fails both the read and every replay. `Error` separates source
+failures, malformed messages with resource refusals, and a stopped receiver.
+Dropping a future cancels it and releases what it held.
+
 ## Constructing timestamp requests
 
 `timestamp::NewRequest::encode_der` encodes an RFC3161 request over an original

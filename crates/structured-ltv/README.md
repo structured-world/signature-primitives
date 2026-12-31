@@ -24,6 +24,17 @@ under the query that performs it; retained facts are never prepaid work.
 
 ## Facts
 
+- `report::build` maps established validation facts under [ETSI TS 119 102-2 V1.4.1 clause 4](https://www.etsi.org/deliver/etsi_ts/119100_119199/11910202/01.04.01_60/ts_11910202v010401p.pdf#page=16).
+  Use the original document, generation and node ordinal for each occurrence.
+  Supply the entire set used by the main and nested reports. The catalogue
+  shares same-kind objects with identical original bytes, keeps all occurrences
+  and assigns distinct identifiers to each signature. Retrieval URIs and
+  digests alone do not establish equality. Use the same report for all views.
+  The caller owns evidence acquisition, URI interpretation, disclosure and XML
+  serialization. `Id` display produces report-local XML identifiers. Use
+  `targets` to preserve the order of each reference group. Measure the public
+  operations with `cargo bench -p structured-ltv --bench pipelines`.
+
 - `validation::validate` implements the basic and with-time indication process
   of ETSI EN 319 102-1 V1.4.1 clauses 5.3.4 and 5.5.4 over caller-established
   format, cryptographic, path, revocation, anchor-recognition and time facts.
@@ -69,6 +80,36 @@ under the query that performs it; retained facts are never prepaid work.
   The report and temporary proof store use accounted, fallible memory.
   `validate_past_signature` can also operate on provisional next-token
   proofs within a format's Evidence Record validation.
+- `validation::trusted_list` implements [ETSI TS 119 615 V1.3.1 clauses 4.3 to 4.5](https://www.etsi.org/deliver/etsi_ts/119600_119699/119615/01.03.01_60/ts_119615v010301p.pdf#page=16).
+  Supply a single authenticated publication with original service histories,
+  certificate-specific path or direct identity comparisons and issuer
+  evidence. A failed authentication must remain a failure outside this input.
+  `CertificateFacts::read` extracts subscriber claims under the original and
+  current budgets. `services` retains all matching entries and their applicable
+  states. `determine` uses the final `Lookup` and compares the complete purpose
+  results at both instants. Pass its `service`, `qc` and `qscd` fields to the
+  applicability process. Keep the two evaluations for diagnostics, including
+  the distinction between an empty search and unavailable evidence.
+- `validation::qualified::assess` applies [ETSI TS 119 172-4 V1.2.1 clause 4](https://www.etsi.org/deliver/etsi_ts/119100_119199/11917204/01.02.01_60/ts_11917204v010201p.pdf)
+  to one signer's established facts. Select the real-time or deferred profile
+  before requesting status information. Supply the authenticated CA/QC service
+  at certificate issuance (NotBefore), the certificate and device results at
+  the final best-signature-time, and the applicable CRL or OCSP evidence.
+  The caller owns trust, the selected regional rules and the presentation of
+  the borrowed reporting facts. Include the `SCOPE` statement, signer identity,
+  signed data, attributes, timing evidence and any warnings in the report.
+  A successful result distinguishes QES from QSeal. An unsupported suite,
+  missing evidence or an inconclusive device result cannot establish either.
+  The status age is signed and includes UTC corrections. Run
+  `cargo bench -p structured-ltv --bench pipelines` to measure the operations.
+  When the history lookup depends on the validation result, call
+  `qualified::prepare` with the original certificate ordinal. Use
+  `Prepared::lookup` to select the service, QC and QSCD evidence from the
+  same authenticated history. The returned coordinates distinguish current
+  paths from historical candidates. If the signer is unknown, skip the
+  lookup. `Prepared::finish` consumes the prepared result and borrows the
+  evidence for the report. Both entry points run validation once and use
+  the same work budget.
 - `timestamp` retains a completed CMS token check as `Verified`, with the
   original token, signature, property and `Purpose` (content, signature,
   validation data or archive). It derives complete generation intervals from

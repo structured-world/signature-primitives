@@ -48,6 +48,23 @@ pub struct Octets<'a> {
 }
 
 impl<'a> Octets<'a> {
+    // The signing service supplied the logical signature octets directly.
+    // Their coordinates are relative to that response, without a CMS header.
+    pub(crate) fn external(parser: &'a Parser, bytes: &'a [u8], field: &'static str) -> Self {
+        let span = Span {
+            start: 0,
+            length: bytes.len() as u64,
+        };
+        Self {
+            parser,
+            outer_depth: 0,
+            carrier: span,
+            contents: span,
+            storage: Storage::One([Piece { bytes, span }]),
+            length: bytes.len(),
+            field,
+        }
+    }
     /// Reads logical `IA5String` contents through the SAME iterative base-string
     /// walker. BER constructed strings carry OCTET STRING fragments (X.690
     /// §8.23.3); DER remains primitive. ASCII validation is admitted before every

@@ -16,6 +16,33 @@ bytes are never serialized to bridge the layers.
 Source and package verification do not establish availability of a particular
 registry version or consumer adoption.
 
+## Production
+
+`produce::Signer` prepares B-B over attached or detached id-data using
+the CMS producer and an explicit signing time. The caller signs the exact
+`Prepared::signing_input()` and passes the encoded signature to `finish` or
+`finish_into` with the selected provider and signature identifier reader.
+These shared CMS operations verify the returned signature before assembly.
+Use `assemble` only for unchecked encoding.
+Parse the result and select the original signer through `prepare::Preparation`.
+Use `produce::Extension` for the next operation.
+
+1. At B-B, request a signature timestamp. Submit the DER request and pass
+   the parsed response, its selected TSA certificate and UTC corrections
+   to `Stamp::finish` for B-T.
+2. At B-T, add the complete validation set with `with_material`. Include
+   all relevant participants and any base CRLs required by delta CRLs.
+3. At B-LT or B-LTA, include missing material before each archive request.
+   The archive index covers the original certificate and revocation choices
+   and individual unsigned values. The next renewal includes the prior token.
+
+The producer handles baseline signatures with root material placement.
+Historical mechanisms that freeze root fields require their separate placement
+rules. The caller establishes the validation set, trust, time and renewal
+policy. Check the completed signature with the validation APIs before use.
+Run `cargo bench -p structured-cades --bench production` for timing samples
+with independent P-256 fixtures, excluding external signing and transport.
+
 ## Processing
 
 `source::Document` binds the original `SignedData` model and selected root.

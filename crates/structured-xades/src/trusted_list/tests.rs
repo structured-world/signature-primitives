@@ -4,6 +4,8 @@ use alloc::{sync::Arc, vec::Vec};
 use core::cell::Cell;
 use structured_asn1::memory::{Memory, MemoryAccount};
 
+mod qualification;
+
 fn memory(limit: usize) -> Memory {
     Memory::new(Arc::new(MemoryAccount::new(0, limit)))
 }

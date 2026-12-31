@@ -479,7 +479,7 @@ impl<T: Copy, W: Work> OwnedVec<T, W> {
         } else {
             self.try_reserve(values.len())?;
         }
-        self.values.extend_from_slice(values);
+        allocator::append(&mut self.values, values);
         Ok(())
     }
     /// Copies values into independently charged storage in the same domain.
@@ -488,8 +488,7 @@ impl<T: Copy, W: Work> OwnedVec<T, W> {
         let work = self.values.len().max(core::mem::size_of_val(&**self));
         self.values.allocator().work().charge_work(work as u64)?;
         copy.try_reserve_exact(self.values.len())?;
-        // Reservation above guarantees the Copy specialization cannot allocate.
-        copy.values.extend_from_slice(&self.values);
+        allocator::append(&mut copy.values, &self.values);
         Ok(copy)
     }
 }

@@ -357,6 +357,10 @@ pub struct Execution<'a> {
 }
 
 impl<'a> Execution<'a> {
+    pub(crate) fn budget(&self) -> BudgetView<'a> {
+        self.budget
+    }
+
     pub(crate) fn new(memory: &'a Memory, budget: BudgetView<'a>) -> Self {
         Self { memory, budget }
     }

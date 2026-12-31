@@ -4,6 +4,10 @@ use crate::Span;
 use crate::memory::{Execution, MemoryError, OwnedVec, Work};
 use crate::source::Snapshot;
 use core::future::{Future, ready};
+use core::num::NonZeroUsize;
+
+mod framing;
+pub use framing::{Fragment, Frame, FrameError, FrameReader};
 
 /// One immutable original byte source, including its exact length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,9 +130,10 @@ pub enum InputError<E> {
     },
 }
 
-// Cache granularity, not a document-size policy or acceptance ceiling.
-const WINDOW: usize = 4096;
-const ZERO_WINDOW: [u8; WINDOW] = [0; WINDOW];
+/// Cache granularity of [`Window::new`], not a document-size policy or
+/// acceptance ceiling.
+pub const PAGE: NonZeroUsize = NonZeroUsize::new(4096).expect("a page is not empty");
+const ZERO_PAGE: [u8; PAGE.get()] = [0; PAGE.get()];
 
 /// A bounded resident window over one exact source view and execution.
 /// Cache hits still check source identity and current admission. Scratch is
@@ -142,20 +147,35 @@ pub struct Window<'q, S: RangeSource> {
     start: u64,
     filled: usize,
     aligned: bool,
+    page: NonZeroUsize,
     quantum: usize,
 }
 
 impl<'q, S: RangeSource> Window<'q, S> {
-    /// Opens a bounded region of an already selected immutable view.
-    ///
-    /// # Panics
-    /// Only if the internal fixed scratch size no longer fits target `usize`.
-    /// The selected input length is bounded by that fixed size before conversion.
+    /// Opens a bounded region of an already selected immutable view, acquiring
+    /// it in reads of at most [`PAGE`] octets.
     pub fn new(
         source: &'q S,
         stamp: Stamp<S::Document, S::Generation>,
         bounds: Span,
         work: Execution<'q>,
+    ) -> Result<Self, InputError<S::Error>> {
+        Self::paged(source, stamp, bounds, work, PAGE)
+    }
+
+    /// Opens a bounded region acquired in reads of at most `page` octets, for a
+    /// source where one read costs much more than the octets it returns.
+    ///
+    /// The window holds one page, or the whole region when that is smaller.
+    ///
+    /// # Panics
+    /// Never: the region length is bounded by `page` before its conversion.
+    pub fn paged(
+        source: &'q S,
+        stamp: Stamp<S::Document, S::Generation>,
+        bounds: Span,
+        work: Execution<'q>,
+        page: NonZeroUsize,
     ) -> Result<Self, InputError<S::Error>> {
         let Some(end) = bounds.start.checked_add(bounds.length) else {
             return Err(InputError::Contract { range: bounds });
@@ -165,14 +185,19 @@ impl<'q, S: RangeSource> Window<'q, S> {
         }
         Self::guard(source, stamp, &work, bounds)?;
         let mut bytes = work.vector();
-        let size = usize::try_from(bounds.length.min(WINDOW as u64))
+        let size = usize::try_from(bounds.length.min(page.get() as u64))
             .expect("bounded window length fits usize");
-        bytes
-            .try_extend_from_slice(&ZERO_WINDOW[..size])
-            .map_err(|cause| InputError::Resource {
-                range: bounds,
-                cause,
-            })?;
+        let refused = |cause| InputError::Resource {
+            range: bounds,
+            cause,
+        };
+        bytes.try_reserve_exact(size).map_err(refused)?;
+        while bytes.len() < size {
+            let zeros = (size - bytes.len()).min(ZERO_PAGE.len());
+            bytes
+                .try_extend_from_slice(&ZERO_PAGE[..zeros])
+                .map_err(refused)?;
+        }
         Ok(Self {
             source,
             stamp,
@@ -182,7 +207,8 @@ impl<'q, S: RangeSource> Window<'q, S> {
             start: 0,
             filled: 0,
             aligned: true,
-            quantum: WINDOW,
+            page,
+            quantum: page.get(),
         })
     }
 
@@ -207,7 +233,7 @@ impl<'q, S: RangeSource> Window<'q, S> {
     /// Independent bounded cache with the same snapshot/execution. Comparing
     /// distant regions does not evict one window for every compared byte.
     pub fn fork(&self) -> Result<Self, InputError<S::Error>> {
-        let mut fork = Self::new(self.source, self.stamp, self.bounds, self.work)?;
+        let mut fork = Self::paged(self.source, self.stamp, self.bounds, self.work, self.page)?;
         fork.aligned = self.aligned;
         fork.quantum = self.quantum;
         Ok(fork)
@@ -271,7 +297,7 @@ impl<'q, S: RangeSource> Window<'q, S> {
             if count < wanted {
                 // A short read adapts acquisition granularity, not semantics.
                 // Subsequent copies are admitted for the smaller requested
-                // buffer instead of repeatedly prepaying a whole 4KiB page.
+                // buffer instead of repeatedly prepaying a whole page.
                 self.quantum = count;
                 self.aligned = false;
             }
@@ -307,7 +333,7 @@ impl<'q, S: RangeSource> Window<'q, S> {
         }
         loop {
             let mut start = if self.aligned {
-                offset / WINDOW as u64 * WINDOW as u64
+                offset - offset % self.page.get() as u64
             } else {
                 offset
             };

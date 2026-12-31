@@ -65,6 +65,26 @@ fn map_removal_admits_metadata_and_movement_before_mutation() {
 }
 
 #[test]
+fn repeated_appends_keep_every_value_across_growth() {
+    // Appending copies whole runs into raw capacity. A wrong offset, a length in
+    // octets rather than elements, or a missed growth would lose or shift values.
+    let account = memory(1 << 16);
+    let mut values = account.vector();
+    let mut expected = alloc::vec::Vec::new();
+    for run in 0..40_u64 {
+        let part: alloc::vec::Vec<_> = (0..run).map(|value| (run, value)).collect();
+        values.try_extend_from_slice(&part).unwrap();
+        expected.extend(part);
+        assert_eq!(&*values, expected);
+    }
+    assert_eq!(&*values.try_copy().unwrap(), expected);
+    let mut units = account.vector();
+    units.try_extend_from_slice(&[(); 3]).unwrap();
+    units.try_extend_from_slice(&[(); 4]).unwrap();
+    assert_eq!(units.len(), 7);
+}
+
+#[test]
 fn fallible_sort_preserves_order_and_multiplicity_without_allocating() {
     // Heap boundaries include empty, singleton, even/odd lengths and duplicate
     // keys. Sorting retains exactly the existing allocation and every value.

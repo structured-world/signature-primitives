@@ -22,6 +22,9 @@ mod timestamp_response_native;
 #[path = "ed25519/policy_accuracy.rs"]
 mod policy_accuracy;
 
+#[path = "ed25519/ranged.rs"]
+mod ranged;
+
 #[derive(Debug)]
 enum Failure {
     Resource(MemoryError),

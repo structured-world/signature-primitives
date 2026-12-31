@@ -29,6 +29,39 @@ fn parser(capacity: usize, work: usize) -> Parser {
     )
 }
 
+// A long-form length can straddle two windows. The header must retain
+// its original position and must not extend past its enclosing value.
+#[test]
+fn frame_across_pages() {
+    let parser = parser(8192, 100_000);
+    let mut bytes = [0; 4500];
+    bytes[4095..4099].copy_from_slice(&[4, 0x82, 1, 0]);
+    let source = Slice::new(&bytes, stamp(0).snapshot);
+    let mut window = Window::new(
+        &source,
+        source.stamp(),
+        Span {
+            start: 0,
+            length: 4500,
+        },
+        parser.execution_in(parser.memory()),
+    )
+    .unwrap();
+    let frame = finish(window.frame(4095, 4355, Encoding::Der, 1)).unwrap();
+    assert_eq!(
+        frame.header,
+        Span {
+            start: 4095,
+            length: 4
+        }
+    );
+    assert_eq!(frame.length, crate::Length::Definite(256));
+    assert!(matches!(
+        finish(window.frame(4095, 4354, Encoding::Der, 1)),
+        Err(FrameError::Encoding(crate::ErrorCode::UnexpectedEnd, 4095))
+    ));
+}
+
 fn stamp(length: u64) -> Stamp<u64, u64> {
     Stamp {
         snapshot: Snapshot {

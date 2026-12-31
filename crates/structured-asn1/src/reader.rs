@@ -1126,15 +1126,15 @@ impl<'a: 'operation, 'operation> ScopedReader<'a, 'operation> {
 }
 
 #[derive(Clone, Copy)]
-struct Header {
-    tag: Tag,
-    length: Length,
+pub(crate) struct Header {
+    pub(crate) tag: Tag,
+    pub(crate) length: Length,
     start: u64,
-    len: usize,
+    pub(crate) len: usize,
 }
 
 /// Both ordinary parsing and indefinite scans use the same pre-admission path.
-fn header_at(
+pub(crate) fn header_at(
     input: &[u8],
     encoding: Encoding,
     start: u64,

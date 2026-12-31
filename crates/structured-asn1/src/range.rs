@@ -5,6 +5,9 @@ use crate::memory::{Execution, MemoryError, OwnedVec, Work};
 use crate::source::Snapshot;
 use core::future::{Future, ready};
 
+mod framing;
+pub use framing::{Frame, FrameError};
+
 /// One immutable original byte source, including its exact length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp<D, G> {

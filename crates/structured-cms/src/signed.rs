@@ -1,6 +1,7 @@
 //! `SignedData` catalogues and version facts, without application trust decisions.
 
 use crate::content::{ContentInfo, Encapsulated};
+pub mod ranged;
 use crate::signer::{SignerInfo, required};
 use crate::{Error, ErrorCode, Result, oid};
 use structured_asn1::memory::{OwnedVec, Work};

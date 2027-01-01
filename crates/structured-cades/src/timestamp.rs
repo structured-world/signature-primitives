@@ -72,6 +72,48 @@ pub fn with_token<'m, 'd, R, E>(
     operation: &Reader<'d>,
     visitor: impl for<'scope> FnOnce(Context<'scope, 'm, 'd>) -> Result<R, E>,
 ) -> Result<R, VisitError<E>> {
+    let (entry, token, reader) = select(prepared, ordinal, operation)?;
+    visitor(Context {
+        prepared,
+        ordinal,
+        entry,
+        token,
+        reader: &reader,
+    })
+    .map_err(VisitError::Callback)
+}
+
+/// Borrows one token as [`with_token`] does, for a visitor that suspends while
+/// it reads the covered octets.
+///
+/// # Errors
+///
+/// What [`with_token`] refuses. Dropping the future leaves no partial result.
+pub async fn with_token_async<'m, 'd, R, E>(
+    prepared: &Preparation<'m, 'd>,
+    ordinal: usize,
+    operation: &Reader<'d>,
+    visitor: impl for<'scope> AsyncFnOnce(Context<'scope, 'm, 'd>) -> Result<R, E>,
+) -> Result<R, VisitError<E>> {
+    let (entry, token, reader) = select(prepared, ordinal, operation)?;
+    visitor(Context {
+        prepared,
+        ordinal,
+        entry,
+        token,
+        reader: &reader,
+    })
+    .await
+    .map_err(VisitError::Callback)
+}
+
+type Selected<'s, 'd> = (&'s Timestamp<'d>, &'s Token<'d>, Reader<'d>);
+
+fn select<'s, 'd, E>(
+    prepared: &'s Preparation<'_, 'd>,
+    ordinal: usize,
+    operation: &Reader<'d>,
+) -> Result<Selected<'s, 'd>, VisitError<E>> {
     prepared
         .document()
         .message()
@@ -85,26 +127,16 @@ pub fn with_token<'m, 'd, R, E>(
             at: prepared.signer().span().start,
         })
     })?;
-    let source = entry.source().ok_or(VisitError::Unreadable {
+    let unreadable = || VisitError::Unreadable {
         property: entry.property(),
-    })?;
-    let reader = source
+    };
+    let reader = entry
+        .source()
+        .ok_or_else(unreadable)?
         .reader_in(operation)
         .map_err(VisitError::Processing)?;
-    let Some(model) = prepared.parsed.token(ordinal) else {
-        return Err(VisitError::Unreadable {
-            property: entry.property(),
-        });
-    };
-    let token = model.token;
-    visitor(Context {
-        prepared,
-        ordinal,
-        entry,
-        token,
-        reader: &reader,
-    })
-    .map_err(VisitError::Callback)
+    let model = prepared.parsed.token(ordinal).ok_or_else(unreadable)?;
+    Ok((entry, model.token, reader))
 }
 
 /// Short original token view. Any references into its movable parsed model are
@@ -492,6 +524,110 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
         S: tsp::ComputedInput<P, PE>,
     {
         let (recognizes, profile) = callbacks;
+        self.preflight()?;
+        let selection = Self::check_context(path, certificate_parent, time);
+        let restriction = core::cell::Cell::new(PathRestriction::Unproven);
+        let checked = self
+            .token
+            .check_input_with_profile(
+                provider,
+                self.reader,
+                &selection,
+                covered,
+                recognizes,
+                |input| {
+                    if self.entry.purpose() == Purpose::Archive
+                        && self.entry.preservation_kind().is_none()
+                    {
+                        Self::archive_profile(&input)?;
+                    }
+                    restriction.set(Self::profile_rules(&input, path, provider)?);
+                    profile(input).map_err(|cause| ProfileFailure {
+                        source: cause.source,
+                        cause: ProfileError::Input(cause.cause),
+                    })
+                },
+            )
+            .map_err(CheckError::Check)?;
+        let target = path.target();
+        Ok(self.checked(
+            checked,
+            restriction.get(),
+            target.certificate(),
+            target.key(),
+        ))
+    }
+
+    /// The same check over octets a suspending source supplies. Only earlier
+    /// archive forms read their input here, so no `ATSv3` rule applies.
+    #[expect(
+        clippy::result_large_err,
+        reason = "mapped original causes remain unboxed on an exhausted account"
+    )]
+    async fn check_computed_async<'a, 'p, P, S, PE, RE>(
+        &'a self,
+        provider: &'a P,
+        path: &'p CheckedPath<'d>,
+        certificate_parent: &Reader<'d>,
+        time: &CheckTime<'_, 'd>,
+        covered: &mut S,
+        recognizes: impl FnMut(&tsp::TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
+    ) -> Result<Checked<'m, 'd, 'p>, CheckError<S::Error, PE, RE>>
+    where
+        P: for<'scope> SignatureProvider<'scope, Error = PE>,
+        S: tsp::AsyncComputedInput<P, PE>,
+    {
+        self.preflight()?;
+        let selection = Self::check_context(path, certificate_parent, time);
+        let restriction = core::cell::Cell::new(PathRestriction::Unproven);
+        let checked = self
+            .token
+            .check_async_with_profile(
+                provider,
+                self.reader,
+                &selection,
+                covered,
+                recognizes,
+                |input| {
+                    restriction.set(Self::profile_rules(&input, path, provider)?);
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(CheckError::Check)?;
+        let target = path.target();
+        Ok(self.checked(
+            checked,
+            restriction.get(),
+            target.certificate(),
+            target.key(),
+        ))
+    }
+
+    fn check_context<'c>(
+        path: &'c CheckedPath<'d>,
+        certificate_parent: &'c Reader<'d>,
+        time: &CheckTime<'c, 'd>,
+    ) -> CheckContext<'d, 'c> {
+        let target = path.target();
+        CheckContext {
+            certificate: target.certificate(),
+            certificate_parent,
+            key: target.key(),
+            requested: None,
+            utc: time.utc,
+            reference: time.reference,
+            window: None,
+            policy_accuracy: time.policy_accuracy,
+        }
+    }
+
+    /// Format refusals that precede every provider call and source read.
+    #[expect(
+        clippy::result_large_err,
+        reason = "mapped original causes remain unboxed on an exhausted account"
+    )]
+    fn preflight<SE, PE, RE, FE>(&self) -> Result<(), CheckError<SE, PE, RE, FE>> {
         if self
             .properties()
             .is_some_and(|properties| !properties.faults().is_empty())
@@ -516,43 +652,7 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
                 at: digest.offset(),
             });
         }
-        let target = path.target();
-        let certificate = target.certificate();
-        let key = target.key();
-        let selection = CheckContext {
-            certificate,
-            certificate_parent,
-            key,
-            requested: None,
-            utc: time.utc,
-            reference: time.reference,
-            window: None,
-            policy_accuracy: time.policy_accuracy,
-        };
-        let restriction = core::cell::Cell::new(PathRestriction::Unproven);
-        let checked = self
-            .token
-            .check_input_with_profile(
-                provider,
-                self.reader,
-                &selection,
-                covered,
-                recognizes,
-                |input| {
-                    if self.entry.purpose() == Purpose::Archive
-                        && self.entry.preservation_kind().is_none()
-                    {
-                        Self::archive_profile(&input)?;
-                    }
-                    restriction.set(Self::profile_rules(&input, path, provider)?);
-                    profile(input).map_err(|cause| ProfileFailure {
-                        source: cause.source,
-                        cause: ProfileError::Input(cause.cause),
-                    })
-                },
-            )
-            .map_err(CheckError::Check)?;
-        Ok(self.checked(checked, restriction.get(), certificate, key))
+        Ok(())
     }
     pub(crate) fn checked<'p>(
         &self,

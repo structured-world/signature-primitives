@@ -3,6 +3,8 @@
 mod content_fixture;
 mod support;
 
+#[path = "historical_inputs/ranged.rs"]
+mod ranged;
 #[path = "historical_inputs/references.rs"]
 mod references;
 

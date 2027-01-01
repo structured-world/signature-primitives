@@ -34,7 +34,9 @@ pub use extended::{ExtendedKind, ReferenceSyntax, read_extended};
 pub(crate) mod profile;
 mod selection;
 pub(crate) mod tokens;
-pub use material::{Carried, CarriedCause, CarriedError, CarriedMaterial, OtherCarried};
+pub use material::{
+    Carried, CarriedCause, CarriedChoice, CarriedError, CarriedMaterial, OtherCarried,
+};
 pub use profile::{DigestError, DigestUse};
 pub use selection::{
     RequirementError, RequirementResult, TimestampSelection, extended_requirements, requirements,

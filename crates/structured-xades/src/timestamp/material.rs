@@ -90,7 +90,136 @@ pub struct CarriedError<N, D, G> {
     pub cause: CarriedCause,
 }
 
+/// One original CMS choice, with no assertion about its trust or usability.
+pub enum CarriedChoice<'a> {
+    /// Complete or delta CRL.
+    Crl(CertificateList<'a>),
+    /// A successful OCSP envelope. Retain the envelope even if its known
+    /// basic payload is malformed. An unsupported syntax gives `Ok(None)`.
+    Ocsp {
+        /// The original envelope.
+        response: ResponseBytes<'a>,
+        /// The independent payload reading.
+        basic: Result<Option<BasicResponse<'a>>, structured_pkix::Error>,
+    },
+    /// An opaque format other than OCSP.
+    Other(OtherCarried<'a>),
+    /// A choice whose outer syntax or known value could not be read.
+    Unreadable(CarriedCause),
+}
+
+fn read_choice<'a>(
+    operation: &Reader<'a>,
+    reader: &Reader<'a>,
+    entry: &Element<'a>,
+) -> Result<CarriedChoice<'a>, CarriedCause> {
+    // RFC 5652 §10.2.1 and RFC 5940 §3. Only a successful OCSP envelope
+    // has a response payload. RFC 6960 §4.2.1 keeps unfamiliar types opaque.
+    // https://www.rfc-editor.org/rfc/rfc5940#section-3
+    if entry.tag() == Tag::constructed(universal::SEQUENCE) {
+        return CertificateList::read_element(reader, entry)
+            .map(CarriedChoice::Crl)
+            .map_err(CarriedCause::Pkix);
+    }
+    let format = OtherRevocationInfo::read(reader, entry).map_err(CarriedCause::Cms)?;
+    let other = OtherCarried {
+        kind: format.kind(),
+        value: format.value(),
+    };
+    let Some(response) = format.ocsp().map_err(CarriedCause::Cms)? else {
+        return Ok(CarriedChoice::Other(other));
+    };
+    let basic = match response.basic_in(operation) {
+        Err(cause) if cause.is_resource() => return Err(CarriedCause::Pkix(cause)),
+        result => result,
+    };
+    Ok(CarriedChoice::Ocsp { response, basic })
+}
+
 impl<'source, N: Copy, D: Copy, G: Copy> TokenView<'source, N, D, G> {
+    /// Inspect each original revocation choice once, in token and choice
+    /// order, without building a catalogue. A malformed choice does not
+    /// suppress its siblings. The visitor is responsible for its own work
+    /// and storage. Its earlier effects are retained on a later refusal.
+    ///
+    /// # Errors
+    /// Source/query admission, resource errors and visitor refusal stop the
+    /// walk at the original location. They never become unreadable evidence.
+    pub fn inspect_material_in<'query>(
+        &self,
+        operation: &Reader<'query>,
+        mut visit: impl FnMut(
+            Location<N, D, G>,
+            CarriedOrigin,
+            CarriedChoice<'query>,
+        ) -> Result<(), MemoryError>,
+    ) -> Result<(), CarriedError<N, D, G>>
+    where
+        'source: 'query,
+    {
+        self.walk_material(operation, |location, origin, choice| {
+            visit(location, origin, choice).map_err(CarriedCause::Resource)
+        })
+    }
+
+    fn walk_material<'query>(
+        &self,
+        operation: &Reader<'query>,
+        mut visit: impl FnMut(
+            Location<N, D, G>,
+            CarriedOrigin,
+            CarriedChoice<'query>,
+        ) -> Result<(), CarriedCause>,
+    ) -> Result<(), CarriedError<N, D, G>>
+    where
+        'source: 'query,
+    {
+        if let Some(first) = self.sources().first() {
+            operation
+                .charge(self.sources().len() as u64)
+                .map_err(|cause| CarriedError {
+                    location: first.location(),
+                    origin: CarriedOrigin {
+                        token: 0,
+                        choice: 0,
+                    },
+                    cause: CarriedCause::Encoding(cause),
+                })?;
+        }
+        for (token, (source, reading)) in self.sources().iter().zip(self.readings()).enumerate() {
+            let message = reading.token().message();
+            let location = source.location();
+            let mut choice = 0;
+            loop {
+                let origin = CarriedOrigin { token, choice };
+                let error = |cause| CarriedError {
+                    location,
+                    origin,
+                    cause,
+                };
+                let Some(reader) = message
+                    .revocation_reader_in(operation, choice)
+                    .map_err(|cause| error(CarriedCause::Cms(cause)))?
+                else {
+                    break;
+                };
+                let value = match read_choice(operation, &reader, &message.revocations()[choice]) {
+                    Ok(value) => value,
+                    Err(CarriedCause::Cms(cause)) if !cause.is_resource() => {
+                        CarriedChoice::Unreadable(CarriedCause::Cms(cause))
+                    }
+                    Err(CarriedCause::Pkix(cause)) if !cause.is_resource() => {
+                        CarriedChoice::Unreadable(CarriedCause::Pkix(cause))
+                    }
+                    Err(cause) => return Err(error(cause)),
+                };
+                visit(location, origin, value).map_err(error)?;
+                choice += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Decodes all known revocation choices before returning any catalogue.
     /// A partial result is dropped on failure; original source buffers remain
     /// intact. Current operation and original source ceilings both govern every
@@ -107,80 +236,28 @@ impl<'source, N: Copy, D: Copy, G: Copy> TokenView<'source, N, D, G> {
         let mut responses = execution.vector();
         let mut basic = execution.vector();
         let mut other = execution.vector();
-        if let Some(first) = self.sources().first() {
-            operation
-                .charge(self.sources().len() as u64)
-                .map_err(|cause| CarriedError {
-                    location: first.location(),
-                    origin: CarriedOrigin {
-                        token: 0,
-                        choice: 0,
-                    },
-                    cause: CarriedCause::Encoding(cause),
-                })?;
-        }
-        for token in 0..self.sources().len() {
-            let source = &self.sources()[token];
-            let mut choice = 0;
-            loop {
-                let origin = CarriedOrigin { token, choice };
-                let error = |cause| CarriedError {
-                    location: source.location(),
-                    origin,
-                    cause,
-                };
-                let message = self.readings()[token].token().message();
-                let Some(reader) = message
-                    .revocation_reader_in(operation, choice)
-                    .map_err(|cause| error(CarriedCause::Cms(cause)))?
-                else {
-                    break;
-                };
-                let entry = message.revocations()[choice];
-                if entry.tag() == Tag::constructed(universal::SEQUENCE) {
-                    crls.try_reserve(1)
-                        .map_err(|cause| error(CarriedCause::Resource(cause)))?;
-                    let value = CertificateList::read_element(&reader, &entry)
-                        .map_err(|cause| error(CarriedCause::Pkix(cause)))?;
-                    crls.try_push(Carried { origin, value })
-                        .map_err(|cause| error(CarriedCause::Resource(cause)))?;
-                } else {
-                    let format = OtherRevocationInfo::read(&reader, &entry)
-                        .map_err(|cause| error(CarriedCause::Cms(cause)))?;
-                    let value = OtherCarried {
-                        kind: format.kind(),
-                        value: format.value(),
-                    };
-                    if let Some(response) = format
-                        .ocsp()
-                        .map_err(|cause| error(CarriedCause::Cms(cause)))?
-                    {
-                        responses
-                            .try_reserve(1)
-                            .map_err(|cause| error(CarriedCause::Resource(cause)))?;
-                        if let Some(value) = response
-                            .basic_in(operation)
-                            .map_err(|cause| error(CarriedCause::Pkix(cause)))?
-                        {
-                            basic
-                                .try_push(Carried { origin, value })
-                                .map_err(|cause| error(CarriedCause::Resource(cause)))?;
-                        }
-                        responses
-                            .try_push(Carried {
-                                origin,
-                                value: response,
-                            })
-                            .map_err(|cause| error(CarriedCause::Resource(cause)))?;
-                    } else {
-                        other
+        self.walk_material(operation, |_, origin, choice| {
+            match choice {
+                CarriedChoice::Crl(value) => crls.try_push(Carried { origin, value }),
+                CarriedChoice::Ocsp {
+                    response,
+                    basic: payload,
+                } => {
+                    if let Some(value) = payload.map_err(CarriedCause::Pkix)? {
+                        basic
                             .try_push(Carried { origin, value })
-                            .map_err(|cause| error(CarriedCause::Resource(cause)))?;
+                            .map_err(CarriedCause::Resource)?;
                     }
+                    responses.try_push(Carried {
+                        origin,
+                        value: response,
+                    })
                 }
-                choice += 1;
+                CarriedChoice::Other(value) => other.try_push(Carried { origin, value }),
+                CarriedChoice::Unreadable(cause) => return Err(cause),
             }
-        }
+            .map_err(CarriedCause::Resource)
+        })?;
         Ok(CarriedMaterial {
             view: self.reborrow(),
             crls: crls.into_owned(),

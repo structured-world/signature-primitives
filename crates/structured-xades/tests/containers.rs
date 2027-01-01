@@ -3839,6 +3839,101 @@ fn timestamp_carried_material_late_known_failure_drops_all_partial_catalogues() 
 }
 
 #[test]
+fn inspect_material_visits_readable_siblings_and_preserves_known_body_faults() {
+    // The CMS choices are in DER order. A bad CRL, a protocol failure
+    // and a malformed basic body must not hide another usable choice.
+    use timestamp::CarriedChoice;
+    use timestamp_oracle::tlv;
+    let (mut xml, first, second) = token_pipeline_tree();
+    let mut choices = [
+        tlv(0x30, &[]),
+        carried_ocsp_choice(&[0x30, 3, 10, 1, 3]),
+        carried_ocsp_choice(&ocsp_material_envelope(
+            &[0x30, 0],
+            structured_pkix::oid::OCSP_BASIC.as_bytes(),
+        )),
+        carried_ocsp_choice(&ocsp_material_with_certificate(&candidate_certificate())),
+    ];
+    choices.sort();
+    xml.binary = inspection_token_with_choices(&choices.concat(), 5);
+    xml.binary_routes.push((
+        second,
+        inspection_token_with_choices(&tlv(0xa1, &[6, 1, 42, 5, 0]), 5),
+    ));
+    let memory = funded();
+    let parser = structured_asn1::Parser::der(memory.clone());
+    let operation = parser.read(&[], 900).unwrap();
+    let access = Access::new(&xml, xml.snapshot(), &memory);
+    let prepared = prepare::prepare(&access, 0, unsigned::Requirements::Archival, None).unwrap();
+    let held = memory.used();
+    timestamp::with_tokens(
+        &xml,
+        &prepared,
+        &operation,
+        timestamp::TokenProfile::Etsi,
+        |query, view| {
+            let mut visited = 0;
+            view.inspect_material_in(query, |location, origin, value| {
+                assert_eq!(location.node, if visited < 4 { first } else { second });
+                assert_eq!(location.snapshot, xml.snapshot());
+                assert_eq!(
+                    (origin.token, origin.choice),
+                    if visited < 4 { (0, visited) } else { (1, 0) }
+                );
+                match (visited, value) {
+                    (0, CarriedChoice::Unreadable(timestamp::CarriedCause::Pkix(cause))) => {
+                        assert!(!cause.is_resource());
+                    }
+                    (1, CarriedChoice::Unreadable(timestamp::CarriedCause::Cms(cause))) => {
+                        assert!(!cause.is_resource());
+                    }
+                    (
+                        2,
+                        CarriedChoice::Ocsp {
+                            response,
+                            basic: Err(cause),
+                        },
+                    ) => {
+                        assert_eq!(response.payload(), &[0x30, 0]);
+                        assert!(!cause.is_resource());
+                    }
+                    (
+                        3,
+                        CarriedChoice::Ocsp {
+                            response,
+                            basic: Ok(Some(basic)),
+                        },
+                    ) => {
+                        assert_eq!(response.payload().as_ptr(), basic.as_bytes().as_ptr());
+                    }
+                    (4, CarriedChoice::Other(value)) => assert_eq!(value.kind.as_bytes(), &[42]),
+                    _ => panic!("unexpected choice {visited}"),
+                }
+                visited += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(visited, 5);
+            let Err(error) = view.material_in(query) else {
+                panic!("strict reading must refuse")
+            };
+            assert_eq!((error.origin.token, error.origin.choice), (0, 0));
+            let error = view
+                .inspect_material_in(query, |_, _, _| Err(MemoryError::WorkExceeded))
+                .unwrap_err();
+            assert_eq!((error.origin.token, error.origin.choice), (0, 0));
+            assert!(matches!(
+                error.cause,
+                timestamp::CarriedCause::Resource(MemoryError::WorkExceeded)
+            ));
+            Ok::<_, ()>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(memory.used(), held);
+}
+
+#[test]
 fn timestamp_carried_material_empty_set_still_pays_current_metadata_admission() {
     // Source parsing is no work credit for a later narrower operation. Even
     // empty revocation sets must not create successful unfunded traversals.
@@ -3859,6 +3954,9 @@ fn timestamp_carried_material_empty_set_still_pays_current_metadata_admission() 
             memory.clone(),
         );
         let query = denied.read(&[], 0).unwrap();
+        let refusal = view.inspect_material_in(&query, |_, _, _| panic!("unfunded inspection")).unwrap_err();
+        assert!(matches!(refusal.cause, timestamp::CarriedCause::Encoding(cause) if cause.is_resource()));
+        assert_eq!(refusal.location.node, first);
         let Err(error) = view.material_in(&query) else {
             panic!("unfunded metadata must refuse")
         };
@@ -3897,6 +3995,21 @@ fn timestamp_carried_crl_uses_original_choice_bytes_and_actual_enclosing_depth()
         &operation,
         timestamp::TokenProfile::Etsi,
         |query, view| {
+            let mut count = 0;
+            view.inspect_material_in(query, |_, origin, choice| {
+                let timestamp::CarriedChoice::Crl(value) = choice else {
+                    panic!("expected CRL")
+                };
+                let original = view.readings()[origin.token]
+                    .token()
+                    .message()
+                    .revocations()[origin.choice];
+                assert_eq!(value.as_bytes().as_ptr(), original.as_bytes().as_ptr());
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(count, 2);
             let material = view.material_in(query).unwrap();
             assert_eq!(material.crls().len(), 2);
             assert!(material.responses().is_empty());

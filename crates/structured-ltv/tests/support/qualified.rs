@@ -4,7 +4,7 @@ use structured_ltv::{
     validation::{
         Anchor, Chain, Changes, Context, ETSI_TS_119_312_V2_1_1, Element, Elements, Facts, Format,
         Order, Path, Recognition, Reference, Requirements, Signer, Time, Value,
-        long_term::{Inputs, Object, RetryCause, Signature, Validity, ValidityModel},
+        long_term::{Inputs, Object, Signature, Validity, ValidityModel},
         qualified::{
             At, CertificatePurpose, Device, Evidence, Legislation, PathOrigin, Process, Rules,
             Service, Status, StatusSource,
@@ -30,6 +30,11 @@ pub const POLICY: Requirements<'static> = Requirements {
 };
 pub const PATH: Path<'static> = Path {
     chain: Chain::Valid,
+    expiry_evidence: ExpiryEvidence::CaAssuranceAtSigning,
+    signer_revocation: RevocationStatus::NotRevoked {
+        basis: 0,
+        later: None,
+    },
     anchor: Anchor {
         current: Recognition::Recognized,
         over_interval: Recognition::Mixed,
@@ -46,11 +51,6 @@ pub fn facts() -> Facts<'static> {
         signer: Some(Signer {
             not_before: ISSUANCE,
             not_after: at(200_000),
-            expiry_evidence: ExpiryEvidence::CaAssuranceAtSigning,
-            revocation: RevocationStatus::NotRevoked {
-                basis: 0,
-                later: None,
-            },
         }),
         references: &[Reference::Intact],
         value: Value::Verified,
@@ -87,10 +87,8 @@ pub fn inputs<'a>(facts: &'a Facts<'a>) -> Inputs<'a> {
             },
             candidates: &[],
             model: ValidityModel::Shell,
-            revoked_ca_at: None,
-            revocations: &[],
+            current: &[],
             affected_crypto: &[],
-            retry: RetryCause::Other,
         },
         records: &[],
         timestamps: &[],

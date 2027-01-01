@@ -38,12 +38,12 @@ struct List<'a> {
     base: Option<u8>,
     partition: Option<bool>,
     /// onlySomeReasons of a partition, as BIT STRING content.
-    some_reasons: [u8; 2],
+    some_reasons: &'static [u8],
     retains_expired: bool,
 }
 
-const KEY_COMPROMISE: [u8; 2] = [6, 0x40];
-const CA_COMPROMISE: [u8; 2] = [5, 0x20];
+const KEY_COMPROMISE: &[u8] = &[6, 0x40];
+const CA_COMPROMISE: &[u8] = &[5, 0x20];
 
 impl List<'_> {
     const fn empty() -> Self {
@@ -79,7 +79,7 @@ impl List<'_> {
             extensions.extend(ext(
                 oid::ISSUING_DISTRIBUTION_POINT,
                 critical,
-                &tlv(0x30, &tlv(0x83, &self.some_reasons)),
+                &tlv(0x30, &tlv(0x83, self.some_reasons)),
             ));
         }
         if self.retains_expired {
@@ -1101,6 +1101,178 @@ fn malformed_crl_has_a_located_finding_and_cannot_hide_an_independent_source() {
         let only_bad =
             status::assess(&path, 0, &[crl(&bad)], &query, &context, &oracle, &Hash).unwrap();
         assert_eq!(only_bad.status(), Status::NoEvidence);
+    }
+}
+
+#[test]
+fn complementary_crls_require_both_proofs_at_the_historical_limit() {
+    // The old first partition is superseded. The other seven reasons
+    // still require the second list and its own proof.
+    let (root_key, leaf_key) = keys();
+    let (root_der, leaf_der) = certificates(&root_key, &leaf_key);
+    let account = memory(1 << 20);
+    let parser = Parser::der(account.clone());
+    let root = Certificate::read(&parser, &root_der, 1).unwrap();
+    let leaf = Certificate::read(&parser, &leaf_der, 500).unwrap();
+    let oracle = Oracle {
+        calls: Cell::new(0),
+    };
+    let context = context(&account, &oracle);
+    let path = checked(&root, &leaf, &context);
+    let utc = LeapTable::new(at(1).seconds() - 1, at(12).seconds(), &[]).unwrap();
+    let part = List {
+        partition: Some(true),
+        next: "250111000000Z",
+        ..List::empty()
+    };
+    let lists = [
+        List {
+            issued: "250103000000Z",
+            ..part
+        },
+        part,
+        List {
+            some_reasons: &[7, 0x3f, 0x80],
+            ..part
+        },
+    ]
+    .map(|list| list.sign(&root_key));
+    let lists = lists
+        .each_ref()
+        .map(|bytes| CertificateList::read(&parser, bytes, 2000).unwrap());
+    let sources = lists.each_ref().map(crl);
+    let outcome =
+        status::assess(&path, 0, &sources, &query(&utc), &context, &oracle, &Hash).unwrap();
+    assert!(
+        matches!(outcome.status(), Status::NotRevoked { .. }),
+        "{:?}",
+        outcome.status()
+    );
+    assert!(outcome.deciding().eq([1, 2]));
+    let replacement = status::assess(
+        &path,
+        0,
+        &sources[..2],
+        &query(&utc),
+        &context,
+        &oracle,
+        &Hash,
+    )
+    .unwrap();
+    assert!(replacement.deciding().eq([1]));
+    assert!(historical_partition(replacement.statements(), &account, false).is_none());
+    let statements = outcome.statements();
+    assert!(historical_partition(statements, &account, false).is_none());
+    assert_eq!(
+        historical_partition(statements, &account, true),
+        Some(at(4))
+    );
+}
+
+// RFC 5280 §6.3.3(k) requires every reason, including in the historical
+// selection under EN 319 102-1 §5.6.2.2.4 step 2(a).
+fn historical_partition(
+    statements: &[status::Statement<'_>],
+    account: &impl Work,
+    complete: bool,
+) -> Option<Instant> {
+    use structured_ltv::validation::{
+        Chain, ETSI_TS_119_312_V2_1_1, Elements, Requirements, SubIndication, long_term::*,
+    };
+    let validity = Validity {
+        not_before: at(1),
+        not_after: at(9),
+    };
+    let records: Vec<_> = statements
+        .iter()
+        .enumerate()
+        .map(|(index, statement)| RevocationData {
+            object: Object(index + 2),
+            base: None,
+            issuer: Object(1),
+            issuer_validity: validity,
+            issued: statement.issued.instant(),
+            fresh_before: Some(if index == 2 { at(9) } else { at(11) }),
+            status: Revocation::Clear,
+            reasons: statement.reasons,
+            crypto: &[],
+            delegated: None,
+        })
+        .collect();
+    let members = [Member {
+        object: Object(0),
+        crypto: &[],
+        revocations: RevocationCheck::Required(&records),
+    }];
+    let candidates = [Candidate {
+        chain: Chain::Valid,
+        recognized: true,
+        anchor_sunset: None,
+        validity,
+        members: &members,
+    }];
+    let mut proofs = vec![
+        Proof {
+            object: Object(0),
+            at: at(2),
+        },
+        Proof {
+            object: Object(1),
+            at: at(3),
+        },
+        Proof {
+            object: Object(2),
+            at: at(5),
+        },
+        Proof {
+            object: Object(5),
+            at: at(4),
+        },
+    ];
+    if statements.len() > 1 {
+        proofs.push(Proof {
+            object: Object(3),
+            at: at(5),
+        });
+    }
+    if complete {
+        proofs.push(Proof {
+            object: Object(4),
+            at: at(5),
+        });
+    }
+    let requirements = Requirements {
+        crypto: ETSI_TS_119_312_V2_1_1,
+        elements: Elements::NONE,
+        timestamp_delay: None,
+    };
+    let result = validate_past_signature(
+        &PastInputs {
+            object_count: 6,
+            proofs: &proofs,
+            now: at(10),
+            current: Decision::Finding(SubIndication::OutOfBoundsNoPoe),
+            current_path: Some(0),
+            signature: Signature {
+                value: Object(5),
+                validity,
+                candidates: &candidates,
+                model: ValidityModel::Shell,
+                current: &[],
+                affected_crypto: &[],
+            },
+        },
+        &requirements,
+        account,
+    )
+    .unwrap();
+    match result.certificate {
+        Some(PastCertificate::Finding {
+            sub: SubIndication::NoPoe,
+            ..
+        }) => None,
+        Some(PastCertificate::Passed { horizon, .. }) => Some(horizon.time()),
+        _ => panic!("unexpected certificate: {result:?}"),
     }
 }
 

@@ -383,6 +383,7 @@ fn historical_recovery_uses_the_final_proof_and_candidate() {
         issued: at(100_001),
         fresh_before: Some(at(110_000)),
         status: Revocation::Clear,
+        reasons: structured_pkix::crl::Reasons::ALL,
         crypto: &[],
         delegated: None,
     }];
@@ -421,7 +422,6 @@ fn historical_recovery_uses_the_final_proof_and_candidate() {
     input.has_long_term_attributes = true;
     input.signature.validity = validity;
     input.signature.candidates = &paths;
-    input.signature.revocations = &revocations;
     // Both catalogues have path zero. Only the historical service and
     // the earlier qualification record can establish the signature.
     let profile = Profile::RealTimeNotRequired;

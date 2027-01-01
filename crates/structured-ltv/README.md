@@ -54,8 +54,9 @@ under the query that performs it; retained facts are never prepaid work.
   belong to the caller.
   `Chain::DirectTrust` is the explicit route for an active trust anchor that
   is itself the signer. A sunset anchor can fall through to an ordinary path.
-  `Signer::expiry_evidence` records the separate support needed for a finding
-  of non-revocation after expiry.
+  `Signer` holds the shared certificate validity. Each `Path` supplies its
+  own `signer_revocation` and `expiry_evidence`. The result names the original
+  path and reports its status, including when a finding stops the search.
 - `pki::status::assess` evaluates supplied CRLs and OCSP responses for an
   original member of a checked path. It authenticates source signatures with
   caller-supplied capabilities, binds the original issuer or responder,
@@ -65,7 +66,9 @@ under the query that performs it; retained facts are never prepaid work.
   An unusable CRL with a noncritical issuing distribution point does not
   discard other sources. `Assessment::expiry_evidence` reports whether the
   deciding post-expiry assertions cover every revocation reason.
-  `Assessment::disagreeing` lists the statements that contradict the deciding
+  `Assessment::deciding` yields distinct indices into `statements()` without
+  rescanning the catalogue. Use each statement's primary and base source
+  indices to bind its material. `Assessment::disagreeing` lists the statements that contradict the deciding
   ones, including those that a proven revocation leaves out of the status.
   Trust anchors, configured responders, acquisition and freshness policy
   remain explicit caller inputs.
@@ -82,6 +85,16 @@ under the query that performs it; retained facts are never prepaid work.
   The report and temporary proof store use accounted, fallible memory.
   `validate_past_signature` can also operate on provisional next-token
   proofs within a format's Evidence Record validation.
+  Supply `Signature::current` in original path order, with gaps for
+  unavailable history. Historical candidates have their own order. A
+  timestamp or standalone past input carries its original `current_path`.
+  Use `validate_past_certificate` to obtain a certificate limit without a
+  signature. For a separate issuer, attach `Delegated` candidates to the
+  primary or base record. They are checked against the proofs available at
+  that processing step. More than eight nested delegations exhaust work.
+  Pass the original reason coverage on every historical record, including
+  superseded records. A clear answer requires all eight reasons after
+  filtering for historical eligibility.
 - `validation::trusted_list` implements [ETSI TS 119 615 V1.3.1 clauses 4.3 to 4.5](https://www.etsi.org/deliver/etsi_ts/119600_119699/119615/01.03.01_60/ts_119615v010301p.pdf#page=16).
   Supply a single authenticated publication with original service histories,
   certificate-specific path or direct identity comparisons and issuer

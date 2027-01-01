@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.2](https://github.com/structured-world/signature-primitives/compare/structured-ltv-v0.36.1...structured-ltv-v0.36.2) - 2027-01-01
+
+### Added
+
+- *(xades)* inspect timestamp properties and tokens ([#492](https://github.com/structured-world/signature-primitives/pull/492))
+
 ## [0.36.1](https://github.com/structured-world/signature-primitives/compare/structured-ltv-v0.36.0...structured-ltv-v0.36.1) - 2027-01-01
 
 ### Added

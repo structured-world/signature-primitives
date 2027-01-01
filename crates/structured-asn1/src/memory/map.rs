@@ -567,10 +567,13 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key, execution)?;
-        Ok(self.matching_bucket(hash, key, execution)?.map(|index| {
-            let entry = self.values.get_bucket(index).expect("matched bucket");
-            (&entry.key, &entry.value)
-        }))
+        let Some(index) = self.matching_bucket(hash, key, execution)? else {
+            return Ok(None);
+        };
+        let Some(entry) = self.values.get_bucket(index) else {
+            unreachable!("the matching bucket is still occupied");
+        };
+        Ok(Some((&entry.key, &entry.value)))
     }
 
     /// Looks up an entry for mutation without exposing table growth.
@@ -612,13 +615,19 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key, execution)?;
-        Ok(self.matching_bucket(hash, key, execution)?.map(|index| {
-            &mut self
-                .values
-                .get_bucket_mut(index)
-                .expect("matched bucket")
-                .value
-        }))
+        let Some(index) = self.matching_bucket(hash, key, execution)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.matched_value_mut(index)))
+    }
+
+    /// The caller obtained this index from `matching_bucket` and has not
+    /// modified the table since that lookup.
+    fn matched_value_mut(&mut self, index: usize) -> &mut V {
+        let Some(entry) = self.values.get_bucket_mut(index) else {
+            unreachable!("the matching bucket is still occupied");
+        };
+        &mut entry.value
     }
 
     /// Inserts a value fallibly, or replaces the value for an existing key.
@@ -630,12 +639,14 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, MemoryError> {
         let hash = self.hash_key(&key, &self.execution)?;
         if let Some(index) = self.matching_bucket(hash, &key, &self.execution)? {
-            let entry = self.values.get_bucket_mut(index).expect("matched bucket");
             let moves = (core::mem::size_of::<V>() as u64)
                 .checked_mul(2)
                 .ok_or(MemoryError::WorkExceeded)?;
             self.execution.charge_work(moves)?;
-            return Ok(Some(core::mem::replace(&mut entry.value, value)));
+            return Ok(Some(core::mem::replace(
+                self.matched_value_mut(index),
+                value,
+            )));
         }
         if self.vacant == 0 {
             self.rebuild()?;

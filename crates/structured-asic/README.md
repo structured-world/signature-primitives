@@ -67,6 +67,8 @@ references and does not establish full format conformance or trust.
 5. Read carried CAdES/TSP/ERS from `Content` with the same producing session.
    Detached CAdES uses one original payload pass and the existing common batch,
    requiring the full original root signer census before provider initialization.
+   `Content::check_cades` also returns the payload digests that its `Challenge`
+   requests, for the CAdES timestamp and proof checks over the same payload.
    Actual signer/certificate/path binding and B-B/B-T/B-LT/B-LTA reports reuse
    the existing common stages. XML reports are source-bound in the producing scope.
 6. Resolve every ASiC manifest instruction to its exact original members.

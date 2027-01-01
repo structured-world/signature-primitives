@@ -303,11 +303,8 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
         A: Authorities<'d>,
         'd: 'path,
     {
-        if self.required().kind != Kind::EvidenceRecordInternal {
-            return Err(CheckError::Selection(Error::Foreign {
-                at: self.required().property.span().start,
-            }));
-        }
+        self.require_kind(Kind::EvidenceRecordInternal)
+            .map_err(CheckError::Selection)?;
         let mut source = self
             .cms_object(envelope, operation)
             .map_err(CheckError::Selection)?;
@@ -355,11 +352,8 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
         A: Authorities<'d>,
         'd: 'path,
     {
-        if self.required().kind != Kind::EvidenceRecordInternal {
-            return Err(CheckError::Selection(Error::Foreign {
-                at: self.required().property.span().start,
-            }));
-        }
+        self.require_kind(Kind::EvidenceRecordInternal)
+            .map_err(CheckError::Selection)?;
         let mut source = self
             .cms_object_snapshot(envelope, snapshot, operation)
             .map_err(CheckError::Snapshot)?;
@@ -407,11 +401,8 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
         S: Source + BoundContent,
         'd: 'path,
     {
-        if self.required().kind != Kind::EvidenceRecordExternal {
-            return Err(CheckError::Selection(Error::Foreign {
-                at: self.required().property.span().start,
-            }));
-        }
+        self.require_kind(Kind::EvidenceRecordExternal)
+            .map_err(CheckError::Selection)?;
         detached
             .require(self.prepared.document().message())
             .map_err(|cause| CheckError::Selection(Error::Cms(cause)))?;
@@ -464,11 +455,8 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
         S: Source + BoundContent,
         'd: 'path,
     {
-        if self.required().kind != Kind::EvidenceRecordExternal {
-            return Err(CheckError::Selection(Error::Foreign {
-                at: self.required().property.span().start,
-            }));
-        }
+        self.require_kind(Kind::EvidenceRecordExternal)
+            .map_err(CheckError::Selection)?;
         detached
             .require(self.prepared.document().message())
             .map_err(|cause| CheckError::Selection(Error::Cms(cause)))?;

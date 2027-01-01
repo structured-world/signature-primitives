@@ -57,7 +57,7 @@ impl ExtendedKind {
         }
     }
 
-    const fn role(self) -> Role {
+    pub(crate) const fn role(self) -> Role {
         match self {
             Self::SignatureAndReferences(_) => Role::SignatureAndReferences,
             Self::ReferencesOnly(_) => Role::ReferencesOnly,

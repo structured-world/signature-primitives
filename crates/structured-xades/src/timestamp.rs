@@ -43,9 +43,28 @@ pub use selection::{
     requirements_with_counters,
 };
 pub use tokens::{
-    EncodingConformance, TokenEntry, TokenPipelineError, TokenPipelineResult, TokenProfile,
-    TokenReading, TokenSource, TokenView, with_counter_tokens, with_extended_tokens, with_tokens,
+    EncodingConformance, Property, TokenEntry, TokenInspection, TokenPipelineError,
+    TokenPipelineResult, TokenProfile, TokenReading, TokenSource, TokenView, with_counter_tokens,
+    with_extended_tokens, with_tokens,
 };
+
+/// Traversal refusal or the visitor's original cause.
+#[derive(Debug)]
+pub enum InspectionError<E, V> {
+    /// An error outside a single readable property.
+    Traversal(E),
+    /// The visitor stopped inspection.
+    Visitor(V),
+}
+
+impl<E, V> From<E> for InspectionError<E, V> {
+    fn from(error: E) -> Self {
+        Self::Traversal(error)
+    }
+}
+
+/// Completion of a property inspection with distinct traversal and visitor errors.
+pub type InspectionResult<E, V> = Result<(), InspectionError<E, V>>;
 
 /// An implicit timestamp input prescribed by the current baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

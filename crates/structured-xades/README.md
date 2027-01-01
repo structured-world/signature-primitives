@@ -106,6 +106,16 @@ X type 2 or A and binds the verified response to the exact staged input.
 
 `extended::prepare` inventories the reference and material properties and
 all original timestamps, including archive renewals.
+
+For diagnostics, use `extended::inspect_timestamps` or
+`legacy::inspect_timestamps` on the original bound signature. Each property
+keeps its ordinal and role even if its grammar fails. Within the visitor,
+`timestamp::Property::inspect_tokens` reads each original token under the
+selected CMS or ETSI profile. It distinguishes XML placeholders, unsupported
+encodings, lexical decoding failures and malformed CMS from readable tokens.
+Classify only lexical errors as local. Resource, source and generation
+failures stop traversal. Use the complete inventory for proof and coverage.
+
 `validation::check_required_references` checks the required whole-artifact
 digests. `extended::check_incorporation` checks the exact original XML values
 for the selected artifacts that the format requires to be embedded.

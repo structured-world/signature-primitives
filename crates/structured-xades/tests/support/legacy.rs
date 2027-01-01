@@ -259,6 +259,79 @@ fn original_timestamp_and_values_share_the_historical_material_pipeline() {
 }
 
 #[test]
+fn inspection_keeps_historical_xml_and_encoded_occurrences_distinct() {
+    // A missing input recipe cannot erase either token. An XML placeholder
+    // must never be submitted to the CMS reader.
+    for profile in [Profile::V111, Profile::V122, Profile::PreEn] {
+        let mut xml = profile_tree(profile);
+        let ns = profile.namespace();
+        let stamp = append(&mut xml, 7, ns, "SignatureTimeStamp");
+        let first = append(&mut xml, stamp, ns, "EncapsulatedTimeStamp");
+        let second = append(&mut xml, stamp, ns, "EncapsulatedTimeStamp");
+        let placeholder = if profile == Profile::PreEn {
+            None
+        } else {
+            Some(append(&mut xml, stamp, ns, "XMLTimeStamp"))
+        };
+        let archive = append(&mut xml, 7, ns, "ArchiveTimeStamp");
+        let later = append(&mut xml, archive, ns, "EncapsulatedTimeStamp");
+        xml.binary = inspection_token();
+        xml.binary_routes.push((first, vec![0x30, 0]));
+        let work = funded();
+        let parser = structured_asn1::Parser::der(work.clone());
+        let operation = parser.read(&[], 0).unwrap();
+        let access = Access::new(&xml, xml.snapshot(), &work);
+        let prepared =
+            legacy::prepare(&access, &legacy::locate(&access, 0, profile).unwrap()).unwrap();
+        let held = work.used();
+        let mut seen = Vec::new();
+        legacy::inspect_timestamps(
+            &access,
+            &prepared,
+            old::HashDataUri::Standard,
+            |property, reading| {
+                assert_eq!(
+                    reading.is_ok(),
+                    property.ordinal() == 1 && profile == Profile::PreEn
+                );
+                property.inspect_tokens(
+                    &xml,
+                    &operation,
+                    timestamp::TokenProfile::Cms,
+                    |_| false,
+                    |location, index, token| {
+                        match token {
+                            timestamp::TokenInspection::Encoded(entry) => {
+                                assert_ne!(location.node, first);
+                                assert_eq!(entry.source().stamp_index(), property.ordinal());
+                            }
+                            timestamp::TokenInspection::Malformed { .. } => {
+                                assert_eq!(location.node, first);
+                            }
+                            timestamp::TokenInspection::Xml => {
+                                assert_eq!(Some(location.node), placeholder);
+                            }
+                            _ => panic!("unexpected inspection"),
+                        }
+                        seen.push((property.ordinal(), index, location.node));
+                        Ok::<_, ()>(())
+                    },
+                )
+            },
+        )
+        .unwrap();
+        let mut expected = vec![(0, 0, first), (0, 1, second)];
+        if let Some(node) = placeholder {
+            expected.push((0, 2, node));
+        }
+        expected.push((1, 0, later));
+        assert_eq!(seen, expected);
+        assert_eq!(work.used(), held);
+        assert!(legacy::inventory(&access, &prepared, old::HashDataUri::Standard).is_err());
+    }
+}
+
+#[test]
 fn historical_timestamp_material_preserves_adjacent_archive() {
     use structured_xades::material::{self, Placement};
     // A value after an archive has an original container and a distinct

@@ -19,6 +19,160 @@ fn add(xml: &mut Tree, parent: usize, ns: &'static str, local: &'static str) -> 
     node
 }
 
+#[test]
+fn inspection_preserves_failed_property_and_token_ordinals() {
+    // Duplicate singleton tokens invalidate the property, even when one
+    // parses. A later archive must keep its position and its own bytes.
+    let (mut xml, first, second) = token_pipeline_tree();
+    let duplicate = add(&mut xml, 8, XADES, "EncapsulatedTimeStamp");
+    let archive = xml.nodes[second].parent.unwrap();
+    let third = add(&mut xml, archive, XADES, "EncapsulatedTimeStamp");
+    xml.binary = inspection_token();
+    xml.binary_routes.push((first, vec![0x30, 0]));
+    xml.binary_routes.push((second, vec![0x30, 0]));
+    let work = funded();
+    let parser = Parser::der(work.clone());
+    let operation = parser.read(&[], 900).unwrap();
+    let access = Access::new(&xml, xml.snapshot(), &work);
+    let layout = container::locate(&access, 0).unwrap();
+    let bound = binding::bind(&access, &layout).unwrap();
+    let held = work.used();
+    let mut seen = Vec::new();
+    extended::inspect_timestamps(&access, &bound, ReferenceSyntax::V2, |property, reading| {
+        let stamp = property.ordinal();
+        if stamp == 0 {
+            assert_eq!(property.role(), Role::Signature);
+            assert!(
+                matches!(reading,Err(timestamp::InputError::Duplicate{node}) if *node == duplicate)
+            );
+        } else {
+            assert_eq!(property.role(), Role::Archive);
+            assert_eq!(reading.as_ref().unwrap().tokens(), [second, third]);
+        }
+        property.inspect_tokens(
+            &xml,
+            &operation,
+            timestamp::TokenProfile::Etsi,
+            |_| false,
+            |location, index, token| {
+                let valid = match token {
+                    timestamp::TokenInspection::Encoded(entry) => {
+                        let source = entry.source();
+                        assert_eq!(source.stamp_index(), stamp);
+                        assert_eq!(source.token_index(), index);
+                        assert_eq!(source.location(), location);
+                        assert_eq!(source.property(), property.location().node);
+                        assert_eq!(source.signature(), 0);
+                        assert_eq!(source.bytes(), xml.binary);
+                        assert_eq!(source.bytes().as_ptr() as usize, xml.decoded_pointer.get());
+                        assert_eq!(entry.reading().reader().memory().used(), work.used());
+                        true
+                    }
+                    timestamp::TokenInspection::Malformed { bytes, .. } => {
+                        assert_eq!(bytes, [0x30, 0]);
+                        false
+                    }
+                    _ => panic!("unexpected inspection"),
+                };
+                seen.push((stamp, index, location.node, valid));
+                Ok::<_, ()>(())
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        seen,
+        [
+            (0, 0, first, false),
+            (0, 1, duplicate, true),
+            (1, 0, second, false),
+            (1, 1, third, true)
+        ]
+    );
+    assert_eq!(work.used(), held);
+    assert!(
+        matches!(extended::prepare(&access,&bound,ReferenceSyntax::V2),
+        Err(extended::Error::Timestamp(timestamp::InputError::Duplicate{node})) if node == duplicate)
+    );
+}
+
+#[test]
+fn inspection_stops_on_owner_generation_and_budget_refusal() {
+    use timestamp::{InspectionError::Visitor, TokenPipelineError::Access as Failure};
+    // An operational error must stop before any later reading. A visitor
+    // changing the generation also invalidates the current source.
+    for mode in 0..5 {
+        let (mut xml, first, _) = token_pipeline_tree();
+        xml.binary = inspection_token();
+        if mode < 2 {
+            xml.decoding = Decoding::Refuse;
+        }
+        if mode == 2 {
+            xml.binary_encoding = Some("http://uri.etsi.org/01903/v1.2.2#PER");
+        }
+        let work = funded();
+        let budget = if mode == 4 {
+            Memory::new(Arc::new(MemoryAccount::new(1024, 0)))
+        } else {
+            work.clone()
+        };
+        let parser = Parser::der(budget);
+        let operation = parser.read(&[], 0).unwrap();
+        let access = Access::new(&xml, xml.snapshot(), &work);
+        let layout = container::locate(&access, 0).unwrap();
+        let bound = binding::bind(&access, &layout).unwrap();
+        let mut calls = 0;
+        let result =
+            extended::inspect_timestamps(&access, &bound, ReferenceSyntax::V2, |property, _| {
+                property.inspect_tokens(
+                    &xml,
+                    &operation,
+                    timestamp::TokenProfile::Etsi,
+                    |cause| mode == 1 && matches!(cause, Cause::Source),
+                    |_, _, token| {
+                        calls += 1;
+                        match mode {
+                            1 => assert!(matches!(
+                                token,
+                                timestamp::TokenInspection::Decode(Cause::Source)
+                            )),
+                            2 => assert!(matches!(
+                                token,
+                                timestamp::TokenInspection::Encoding(
+                                    binary::Error::UnsupportedEncoding { .. }
+                                )
+                            )),
+                            3 => xml.generation.set(xml.generation.get() + 1),
+                            _ => panic!("terminal failure reached visitor"),
+                        }
+                        Ok::<_, ()>(())
+                    },
+                )
+            });
+        match mode {
+            0 => assert!(matches!(
+                result,
+                Err(Visitor(Failure(AccessError::Xml(Cause::Source))))
+            )),
+            1 | 2 => {
+                result.unwrap();
+                assert_eq!(calls, 2);
+            }
+            3 => assert!(
+                matches!(result,Err(Visitor(Failure(AccessError::Changed{node}))) if node == first)
+            ),
+            4 => assert!(matches!(
+                result,
+                Err(Visitor(Failure(AccessError::Resource {
+                    cause: MemoryError::WorkExceeded,
+                    ..
+                })))
+            )),
+            _ => unreachable!(),
+        }
+    }
+}
+
 fn reference_prefix(xml: &mut Tree, syntax: ReferenceSyntax) -> [usize; 2] {
     let revocation = add(xml, 7, XADES, "CompleteRevocationRefs");
     let other = add(xml, revocation, XADES, "OtherRefs");

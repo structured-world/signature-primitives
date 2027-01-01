@@ -237,7 +237,8 @@ fn entries<X: Xml, W: Work>(
 ) -> ValidationResult<OwnedVec<Occurrence<X>>, X> {
     let mut output = access.execution().vector();
     walk(access, prepared, uri, |node, _, _, entry| {
-        output.try_push(entry.map_err(ValidationError::Input)?)
+        output
+            .try_push(entry.map_err(ValidationError::Input)?)
             .map_err(|cause| resource(node, cause))
     })?;
     Ok(output.into_owned())
@@ -251,23 +252,40 @@ fn entries<X: Xml, W: Work>(
 /// # Errors
 /// A foreign or changed source, access refusal, resource error or visitor
 /// refusal terminates traversal. Earlier visitor effects are retained.
-pub fn inspect_timestamps<X: Xml, W: Work>(
+pub fn inspect_timestamps<X: Xml, W: Work, V>(
     access: &Access<'_, X, W>,
     prepared: &Prepared<X>,
     uri: old::HashDataUri,
-    mut visit: impl FnMut(X::Id, usize, Role, timestamp::InputResult<Occurrence<X>, X>) -> Result<(), MemoryError>,
-) -> ValidationResult<(), X> {
+    mut visit: impl FnMut(
+        timestamp::Property<'_, X::Id, X::Document, X::Generation>,
+        &timestamp::InputResult<Occurrence<X>, X>,
+    ) -> Result<(), V>,
+) -> timestamp::InspectionResult<ValidationError<X::Error, X::Id>, V> {
+    let layout = prepared.binding().containers();
     walk(access, prepared, uri, |node, ordinal, role, entry| {
-        visit(node, ordinal, role, entry).map_err(|cause| resource(node, cause))
+        let occurrence = entry.as_ref().ok();
+        let property = timestamp::Property {
+            root: Location {
+                snapshot: layout.snapshot(),
+                node: layout.signature(),
+            },
+            node,
+            ordinal,
+            role,
+            namespace: prepared.profile().namespace(),
+            tokens: occurrence.map(Occurrence::tokens),
+            xml_token: occurrence.is_some_and(|stamp| stamp.encoded().is_empty()),
+        };
+        visit(property, &entry).map_err(timestamp::InspectionError::Visitor)
     })
 }
 
-fn walk<X: Xml, W: Work>(
+fn walk<X: Xml, W: Work, E: From<ValidationError<X::Error, X::Id>>>(
     access: &Access<'_, X, W>,
     prepared: &Prepared<X>,
     uri: old::HashDataUri,
-    mut visit: impl FnMut(X::Id, usize, Role, timestamp::InputResult<Occurrence<X>, X>) -> ValidationResult<(), X>,
-) -> ValidationResult<(), X> {
+    mut visit: impl FnMut(X::Id, usize, Role, timestamp::InputResult<Occurrence<X>, X>) -> Result<(), E>,
+) -> Result<(), E> {
     let layout = prepared.binding().containers();
     let root = Location {
         snapshot: layout.snapshot(),
@@ -277,7 +295,9 @@ fn walk<X: Xml, W: Work>(
     let mut ordinal = 0;
     for property in prepared.signed_objects().iter().chain(prepared.unsigned()) {
         charge::<X, W>(access.execution(), property.node)?;
-        let Some(role) = old::role(property.name) else { continue };
+        let Some(role) = old::role(property.name) else {
+            continue;
+        };
         let entry = match prepared.profile() {
             Profile::V111 => old::HashDataStamp::read(access, prepared, property.node, uri)
                 .map(Occurrence::HashData),
@@ -286,13 +306,16 @@ fn walk<X: Xml, W: Work>(
                 old::read_pre_en(access, prepared, property.node).map(Occurrence::PreEn)
             }
         };
-        if let Err(cause) = &entry && !cause.is_local_syntax() {
-            return Err(ValidationError::Input(entry.err().expect("non-local failure")));
+        match entry {
+            Err(cause) if !cause.is_local_syntax() => {
+                return Err(ValidationError::Input(cause).into());
+            }
+            reading => visit(property.node, ordinal, role, reading)?,
         }
-        visit(property.node, ordinal, role, entry)?;
         ordinal += 1;
     }
-    admit(access, root)
+    admit(access, root)?;
+    Ok(())
 }
 
 impl<X: Xml> Inventory<'_, X> {

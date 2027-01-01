@@ -5,7 +5,7 @@ use crate::binary::{
     self, EncodingDeclaration, Location, OwnedBinaryXml, OwnedDecoded, PkiEncoding,
 };
 use crate::prepare::Prepared;
-use crate::xml::{Access, AccessError, Snapshot, Xml};
+use crate::xml::{Access, AccessError, Name, Snapshot, Xml};
 use structured_asn1::{
     Encoding, Reader,
     memory::{MemoryError, Work},
@@ -115,8 +115,17 @@ pub struct TokenEntry<'view, 'source, N, D, G> {
     pub(super) reading: &'view TokenReading<'source>,
 }
 impl<'view, N, D, G> TokenEntry<'view, '_, N, D, G> {
-    pub(crate) fn source(&self) -> &'view TokenSource<N, D, G> {
+    /// Original decoded source and location of this reading.
+    #[must_use]
+    pub fn source(&self) -> &'view TokenSource<N, D, G> {
         self.source
+    }
+}
+impl<'view, 'source, N, D, G> TokenEntry<'view, 'source, N, D, G> {
+    /// The token and reader borrowing the associated source.
+    #[must_use]
+    pub fn reading(&self) -> &'view TokenReading<'source> {
+        self.reading
     }
 }
 impl<'source> TokenReading<'source> {
@@ -236,6 +245,193 @@ pub type TokenPipelineResult<T, X, VE> = Result<
         <X as Xml>::Generation,
     >,
 >;
+
+/// An original property occurrence, including those with invalid field syntax.
+/// The ordinal includes failed properties. Only a complete inventory can be
+/// used to establish a timestamp obligation.
+pub struct Property<'a, N, D, G> {
+    pub(crate) root: Location<N, D, G>,
+    pub(crate) node: N,
+    pub(crate) role: Role,
+    pub(crate) ordinal: usize,
+    pub(crate) tokens: Option<&'a [N]>,
+    pub(crate) namespace: &'static str,
+    pub(crate) xml_token: bool,
+}
+
+/// One diagnostic reading, scoped to the original decoded buffer.
+pub enum TokenInspection<'a, N, D, G, E> {
+    /// An encoded token and its original reader and source.
+    Encoded(TokenEntry<'a, 'a, N, D, G>),
+    /// An XML timestamp placeholder, distinct from an encoded CMS token.
+    Xml,
+    /// The original decoded bytes did not form a CMS timestamp.
+    Malformed {
+        /// Unmodified decoded octets.
+        bytes: &'a [u8],
+        /// Original CMS error with decoded-source coordinates.
+        cause: structured_cms::Error,
+    },
+    /// Unknown or unsupported encoding declaration.
+    Encoding(binary::Error<E, core::convert::Infallible, N, D, G>),
+    /// Owner-confirmed lexical failure while decoding this element.
+    Decode(E),
+}
+
+impl<N: Copy, D: Copy, G: Copy> Property<'_, N, D, G> {
+    /// Original property location.
+    #[must_use]
+    pub fn location(&self) -> Location<N, D, G> {
+        Location {
+            snapshot: self.root.snapshot,
+            node: self.node,
+        }
+    }
+
+    /// Original signature identity.
+    #[must_use]
+    pub fn signature(&self) -> N {
+        self.root.node
+    }
+
+    /// Timestamp input role selected by the original property name.
+    #[must_use]
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// Position in the complete traversal, including failed properties.
+    #[must_use]
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// Visit every original token, including duplicates in an invalid property.
+    /// The visitor gets the XML location and token ordinal before the reading.
+    /// For malformed properties only, recover direct token identities from
+    /// the same snapshot. No successful prefix becomes a complete pool.
+    ///
+    /// # Errors
+    /// Access, generation, resource, reader and visitor failures terminate
+    /// traversal. Classify only lexical decode errors as local in
+    /// `is_malformed`. All other owner errors are terminal.
+    pub fn inspect_tokens<X, VE>(
+        &self,
+        xml: &X,
+        operation: &Reader<'_>,
+        profile: TokenProfile,
+        is_malformed: impl Fn(&X::Error) -> bool,
+        mut visit: impl for<'a> FnMut(
+            Location<N, D, G>,
+            usize,
+            TokenInspection<'a, N, D, G, X::Error>,
+        ) -> Result<(), VE>,
+    ) -> TokenPipelineResult<(), X, VE>
+    where
+        X: OwnedBinaryXml<Id = N, Document = D, Generation = G>,
+    {
+        let execution = operation.execution();
+        let access = Access::new(xml, self.root.snapshot, &execution);
+        admit(&access, self.node)?;
+        let mut inspect = |node: N, ordinal: usize, xml_token: bool| {
+            admit(&access, node)?;
+            let location = Location {
+                snapshot: self.root.snapshot,
+                node,
+            };
+            if xml_token {
+                visit(location, ordinal, TokenInspection::Xml)
+                    .map_err(TokenPipelineError::Visitor)?;
+                return admit(&access, node);
+            }
+            let source = match read_source::<X, _, VE>(
+                xml, &access, operation, profile, self, location, ordinal,
+            ) {
+                Ok(source) => source,
+                Err(TokenPipelineError::Encoding(
+                    error @ (binary::Error::UnknownEncoding { .. }
+                    | binary::Error::UnsupportedEncoding { .. }),
+                )) => {
+                    visit(location, ordinal, TokenInspection::Encoding(error))
+                        .map_err(TokenPipelineError::Visitor)?;
+                    return admit(&access, node);
+                }
+                Err(TokenPipelineError::Access(AccessError::Xml(cause)))
+                    if is_malformed(&cause) =>
+                {
+                    // A failed owner callback bypasses the post-success
+                    // snapshot check. Never expose a stale local reading.
+                    admit(&access, node)?;
+                    visit(location, ordinal, TokenInspection::Decode(cause))
+                        .map_err(TokenPipelineError::Visitor)?;
+                    return admit(&access, node);
+                }
+                Err(cause) => return Err(cause),
+            };
+            match read_token::<X, VE>(&source, operation) {
+                Ok(reading) => visit(
+                    location,
+                    ordinal,
+                    TokenInspection::Encoded(TokenEntry {
+                        source: &source,
+                        reading: &reading,
+                    }),
+                ),
+                Err(TokenPipelineError::Token { cause, .. }) if !cause.is_terminal() => visit(
+                    location,
+                    ordinal,
+                    TokenInspection::Malformed {
+                        bytes: source.bytes(),
+                        cause,
+                    },
+                ),
+                Err(cause) => return Err(cause),
+            }
+            .map_err(TokenPipelineError::Visitor)?;
+            admit(&access, node)
+        };
+        if let Some(tokens) = self.tokens {
+            for (ordinal, &node) in tokens.iter().enumerate() {
+                inspect(node, ordinal, self.xml_token)?;
+            }
+        } else {
+            let mut ordinal = 0;
+            let mut child = access
+                .first_child(self.node)
+                .map_err(TokenPipelineError::Access)?;
+            while let Some(node) = child {
+                let encoded = access
+                    .has_name(
+                        node,
+                        Name {
+                            namespace: self.namespace,
+                            local: "EncapsulatedTimeStamp",
+                        },
+                    )
+                    .map_err(TokenPipelineError::Access)?;
+                if encoded
+                    || (self.namespace != crate::container::XADES
+                        && access
+                            .has_name(
+                                node,
+                                Name {
+                                    namespace: self.namespace,
+                                    local: "XMLTimeStamp",
+                                },
+                            )
+                            .map_err(TokenPipelineError::Access)?)
+                {
+                    inspect(node, ordinal, !encoded)?;
+                    ordinal += 1;
+                }
+                child = access
+                    .next_sibling(self.node, node)
+                    .map_err(TokenPipelineError::Access)?;
+            }
+        }
+        admit(&access, self.node)
+    }
+}
 
 /// Retains each actual token once, freezes ownership, then parses through the
 /// same CMS Token kernel used by standalone checks. A scoped visitor may inspect
@@ -434,30 +630,23 @@ where
                 snapshot: root.snapshot,
                 node,
             };
-            let (declaration, encoding) = select_encoding(profile, &access, location)?;
-            let source = binary::owned_source(xml, location, operation)
-                .map_err(TokenPipelineError::Access)?
-                .value;
-            let conformance = declaration_conformance::<X, VE>(
-                profile,
-                declaration.encoding(),
-                &source,
-                operation,
-                location,
+            let property = Property {
+                root: Location {
+                    node: timestamp.signature,
+                    snapshot: root.snapshot,
+                },
+                node: timestamp.property,
+                role: timestamp.role,
+                ordinal: stamp,
+                tokens: Some(timestamp.tokens),
+                namespace: crate::container::XADES,
+                xml_token: false,
+            };
+            let source = read_source(
+                xml, &access, operation, profile, &property, location, ordinal,
             )?;
             sources
-                .try_push(TokenSource {
-                    location,
-                    signature: timestamp.signature,
-                    property: timestamp.property,
-                    role: timestamp.role,
-                    stamp,
-                    ordinal,
-                    encoding,
-                    declaration,
-                    conformance,
-                    source,
-                })
+                .try_push(source)
                 .map_err(|cause| TokenPipelineError::Resource { node, cause })?;
         }
     }
@@ -465,19 +654,8 @@ where
     for index in 0..sources.len() {
         admit(&access, root.node)?;
         let source = &sources[index];
-        let mut reader = source
-            .source
-            .reader_in(operation, source.encoding)
-            .map_err(|cause| TokenPipelineError::Reader {
-                location: source.location,
-                cause,
-            })?;
-        let token = Token::read_from(&mut reader).map_err(|cause| TokenPipelineError::Token {
-            location: source.location,
-            cause,
-        })?;
         readings
-            .try_push(TokenReading { reader, token })
+            .try_push(read_token::<X, VE>(source, operation)?)
             .map_err(|cause| TokenPipelineError::Resource {
                 node: source.location.node,
                 cause,
@@ -496,6 +674,60 @@ where
     .map_err(TokenPipelineError::Visitor)?;
     admit(&access, root.node)?;
     Ok(result)
+}
+
+type SourceFor<X> = TokenSource<<X as Xml>::Id, <X as Xml>::Document, <X as Xml>::Generation>;
+
+fn read_source<X: OwnedBinaryXml, W: Work, VE>(
+    xml: &X,
+    access: &Access<'_, X, W>,
+    operation: &Reader<'_>,
+    profile: TokenProfile,
+    property: &Property<'_, X::Id, X::Document, X::Generation>,
+    location: Location<X::Id, X::Document, X::Generation>,
+    ordinal: usize,
+) -> TokenPipelineResult<SourceFor<X>, X, VE> {
+    let (declaration, encoding) = select_encoding(profile, access, location)?;
+    let source = binary::owned_source(xml, location, operation)
+        .map_err(TokenPipelineError::Access)?
+        .value;
+    let conformance = declaration_conformance::<X, VE>(
+        profile,
+        declaration.encoding(),
+        &source,
+        operation,
+        location,
+    )?;
+    Ok(TokenSource {
+        signature: property.root.node,
+        property: property.node,
+        role: property.role,
+        stamp: property.ordinal,
+        ordinal,
+        location,
+        encoding,
+        declaration,
+        conformance,
+        source,
+    })
+}
+
+fn read_token<'source, X: Xml, VE>(
+    source: &'source TokenSource<X::Id, X::Document, X::Generation>,
+    operation: &'source Reader<'_>,
+) -> TokenPipelineResult<TokenReading<'source>, X, VE> {
+    let mut reader = source
+        .source
+        .reader_in(operation, source.encoding)
+        .map_err(|cause| TokenPipelineError::Reader {
+            location: source.location,
+            cause,
+        })?;
+    let token = Token::read_from(&mut reader).map_err(|cause| TokenPipelineError::Token {
+        location: source.location,
+        cause,
+    })?;
+    Ok(TokenReading { reader, token })
 }
 
 fn select_encoding<X: Xml, W: Work, VE>(

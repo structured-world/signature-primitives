@@ -332,6 +332,71 @@ fn inspection_keeps_historical_xml_and_encoded_occurrences_distinct() {
 }
 
 #[test]
+fn retained_historical_token_keeps_origin_budget_and_excludes_xml_slots() {
+    // XML placeholders do not advance the global encapsulated ordinal.
+    // A later query cannot replace an exhausted original decoding account.
+    use structured_asn1::Parser;
+    use timestamp::{RetainedToken, TokenPipelineError, TokenProfile};
+    let profile = Profile::V122;
+    let ns = profile.namespace();
+    let mut xml = profile_tree(profile);
+    let stamp = append(&mut xml, 7, ns, "SignatureTimeStamp");
+    let placeholder = append(&mut xml, stamp, ns, "XMLTimeStamp");
+    let encoded = append(&mut xml, stamp, ns, "EncapsulatedTimeStamp");
+    xml.binary = inspection_token();
+    let origin = funded();
+    xml.binary_parser.replace(Some(Parser::ber(origin.clone())));
+    let work = funded();
+    let parser = Parser::der(work.clone());
+    let operation = parser.read(&[], 0).unwrap();
+    let access = Access::new(&xml, xml.snapshot(), &work);
+    let prepared = legacy::prepare(&access, &legacy::locate(&access, 0, profile).unwrap()).unwrap();
+    let mut sources = Vec::new();
+    let mut seen = Vec::new();
+    legacy::inspect_timestamps(
+        &access,
+        &prepared,
+        old::HashDataUri::Standard,
+        |property, _| {
+            property.retain_tokens(
+                &xml,
+                &operation,
+                TokenProfile::Etsi,
+                |_| false,
+                |location, index, retained| {
+                    seen.push((location.node, index));
+                    match retained {
+                        RetainedToken::Xml => assert_eq!(location.node, placeholder),
+                        RetainedToken::Encoded(source) => sources.push(source),
+                        _ => panic!("unexpected source"),
+                    }
+                    Ok::<_, ()>(())
+                },
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, [(placeholder, 0), (encoded, 1)]);
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].token_index(), 1);
+    origin.charge_work(origin.work_remaining() as u64).unwrap();
+    let current = Parser::der(funded());
+    let query = current.read(&[], 0).unwrap();
+    let refused = sources[0].with_entry_in::<(), ()>(&query, |_| panic!("unfunded source"));
+    match refused {
+        Err(TokenPipelineError::Reader { location, cause }) => {
+            assert_eq!(location.node, encoded);
+            assert!(cause.is_resource());
+        }
+        Err(TokenPipelineError::Token { location, cause }) => {
+            assert_eq!(location.node, encoded);
+            assert!(cause.is_resource());
+        }
+        _ => panic!("expected terminal resource error"),
+    }
+}
+
+#[test]
 fn historical_timestamp_material_preserves_adjacent_archive() {
     use structured_xades::material::{self, Placement};
     // A value after an archive has an original container and a distinct

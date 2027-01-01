@@ -116,6 +116,18 @@ encodings, lexical decoding failures and malformed CMS from readable tokens.
 Classify only lexical errors as local. Resource, source and generation
 failures stop traversal. Use the complete inventory for proof and coverage.
 
+To keep CRLs or OCSP responses after a visit, call `Property::retain_tokens`
+instead. Save each `RetainedToken::Encoded` source with its position among
+all encapsulated tokens of the signature. Count failed declarations, decode
+errors and malformed CMS in that position, and skip XML placeholders.
+Call `TokenSource::with_entry_in` on each saved source. A non-terminal
+`TokenPipelineError::Token` identifies an unreadable CMS occurrence.
+On success, `TokenEntry::inspect_material_in` accepts the operation and
+the saved position, then visits the same choices as the complete pool.
+Results can borrow the original bytes beyond the visit while the retained
+source and query remain alive. The position is diagnostic, never proof of
+membership in a complete pool.
+
 `validation::check_required_references` checks the required whole-artifact
 digests. `extended::check_incorporation` checks the exact original XML values
 for the selected artifacts that the format requires to be embedded.

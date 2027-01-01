@@ -1,6 +1,6 @@
 //! Carried CMS revocation material, separate from XML material-pool ordinals.
 
-use super::TokenView;
+use super::{TokenEntry, TokenView};
 use crate::binary::Location;
 use structured_asn1::{
     Element, Oid, Reader, Tag,
@@ -140,6 +140,82 @@ fn read_choice<'a>(
     Ok(CarriedChoice::Ocsp { response, basic })
 }
 
+impl<'source, N: Copy, D: Copy, G: Copy> TokenEntry<'_, 'source, N, D, G> {
+    /// Inspect carried choices of this token independently of its siblings.
+    /// Supply its zero-based position among all encapsulated tokens of the
+    /// signature, counting unreadable tokens and excluding XML placeholders.
+    /// This caller-supplied diagnostic ordinal does not establish coverage.
+    ///
+    /// Choices borrow the original decoded source and query, not the visit.
+    /// Resource and visitor failures stop the walk at their original choice.
+    pub fn inspect_material_in<'query>(
+        &self,
+        operation: &Reader<'query>,
+        token: usize,
+        mut visit: impl FnMut(
+            Location<N, D, G>,
+            CarriedOrigin,
+            CarriedChoice<'query>,
+        ) -> Result<(), MemoryError>,
+    ) -> Result<(), CarriedError<N, D, G>>
+    where
+        'source: 'query,
+    {
+        operation.charge(1).map_err(|cause| CarriedError {
+            location: self.source().location(),
+            origin: CarriedOrigin { token, choice: 0 },
+            cause: CarriedCause::Encoding(cause),
+        })?;
+        self.walk_choices(operation, token, |location, origin, choice| {
+            visit(location, origin, choice).map_err(CarriedCause::Resource)
+        })
+    }
+
+    fn walk_choices<'query>(
+        &self,
+        operation: &Reader<'query>,
+        token: usize,
+        mut visit: impl FnMut(
+            Location<N, D, G>,
+            CarriedOrigin,
+            CarriedChoice<'query>,
+        ) -> Result<(), CarriedCause>,
+    ) -> Result<(), CarriedError<N, D, G>>
+    where
+        'source: 'query,
+    {
+        let message = self.reading().token().message();
+        let location = self.source().location();
+        let mut choice = 0;
+        loop {
+            let origin = CarriedOrigin { token, choice };
+            let error = |cause| CarriedError {
+                location,
+                origin,
+                cause,
+            };
+            let Some(reader) = message
+                .revocation_reader_in(operation, choice)
+                .map_err(|cause| error(CarriedCause::Cms(cause)))?
+            else {
+                return Ok(());
+            };
+            let value = match read_choice(operation, &reader, &message.revocations()[choice]) {
+                Ok(value) => value,
+                Err(CarriedCause::Cms(cause)) if !cause.is_terminal() => {
+                    CarriedChoice::Unreadable(CarriedCause::Cms(cause))
+                }
+                Err(CarriedCause::Pkix(cause)) if !terminal(&cause) => {
+                    CarriedChoice::Unreadable(CarriedCause::Pkix(cause))
+                }
+                Err(cause) => return Err(error(cause)),
+            };
+            visit(location, origin, value).map_err(error)?;
+            choice += 1;
+        }
+    }
+}
+
 impl<'source, N: Copy, D: Copy, G: Copy> TokenView<'source, N, D, G> {
     /// Inspect each original revocation choice once, in token and choice
     /// order, without building a catalogue. A malformed choice does not
@@ -191,35 +267,7 @@ impl<'source, N: Copy, D: Copy, G: Copy> TokenView<'source, N, D, G> {
                 })?;
         }
         for (token, (source, reading)) in self.sources().iter().zip(self.readings()).enumerate() {
-            let message = reading.token().message();
-            let location = source.location();
-            let mut choice = 0;
-            loop {
-                let origin = CarriedOrigin { token, choice };
-                let error = |cause| CarriedError {
-                    location,
-                    origin,
-                    cause,
-                };
-                let Some(reader) = message
-                    .revocation_reader_in(operation, choice)
-                    .map_err(|cause| error(CarriedCause::Cms(cause)))?
-                else {
-                    break;
-                };
-                let value = match read_choice(operation, &reader, &message.revocations()[choice]) {
-                    Ok(value) => value,
-                    Err(CarriedCause::Cms(cause)) if !cause.is_terminal() => {
-                        CarriedChoice::Unreadable(CarriedCause::Cms(cause))
-                    }
-                    Err(CarriedCause::Pkix(cause)) if !terminal(&cause) => {
-                        CarriedChoice::Unreadable(CarriedCause::Pkix(cause))
-                    }
-                    Err(cause) => return Err(error(cause)),
-                };
-                visit(location, origin, value).map_err(error)?;
-                choice += 1;
-            }
+            TokenEntry { source, reading }.walk_choices(operation, token, &mut visit)?;
         }
         Ok(())
     }

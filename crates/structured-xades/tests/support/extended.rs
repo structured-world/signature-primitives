@@ -20,6 +20,131 @@ fn add(xml: &mut Tree, parent: usize, ns: &'static str, local: &'static str) -> 
 }
 
 #[test]
+fn retained_sibling_material_outlives_both_visits() {
+    // A broken token occupies its original slot. Keep material borrowed
+    // from the second token after its temporary CMS catalogue has dropped.
+    use timestamp::{CarriedChoice, RetainedToken, TokenPipelineError, TokenProfile};
+    let (mut xml, first, second) = token_pipeline_tree();
+    let crl = readable_crl_fixture(b"261012120000Z");
+    let ocsp = carried_ocsp_choice(&ocsp_material_with_certificate(&candidate_certificate()));
+    xml.binary = inspection_token_with_choices(&[vec![0x30, 0], crl.clone(), ocsp].concat(), 5);
+    xml.binary_routes.push((first, vec![0x30, 0]));
+    let work = funded();
+    let parser = Parser::der(work.clone());
+    let operation = parser.read(&[], 0).unwrap();
+    let access = Access::new(&xml, xml.snapshot(), &work);
+    let bound = binding::bind(&access, &container::locate(&access, 0).unwrap()).unwrap();
+    let held = work.used();
+    let mut sources = Vec::new();
+    extended::inspect_timestamps(&access, &bound, ReferenceSyntax::V2, |property, _| {
+        property.retain_tokens(
+            &xml,
+            &operation,
+            TokenProfile::Etsi,
+            |_| false,
+            |location, ordinal, retained| {
+                let RetainedToken::Encoded(source) = retained else {
+                    panic!("expected decoded token")
+                };
+                assert_eq!(source.location(), location);
+                assert_eq!(source.token_index(), ordinal);
+                assert_eq!(source.stamp_index(), property.ordinal());
+                assert_eq!(source.bytes().as_ptr() as usize, xml.decoded_pointer.get());
+                sources.push(source);
+                Ok::<_, ()>(())
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(sources.len(), 2);
+    assert!(work.used() > held);
+    assert!(matches!(
+        sources[0].with_entry_in::<(), ()>(&operation, |_| panic!("broken token")),
+        Err(TokenPipelineError::Token { location, cause }) if location.node == first && !cause.is_terminal()
+    ));
+    let (list, basic) = sources[1]
+        .with_entry_in(&operation, |entry| {
+            let mut list = None;
+            let mut basic = None;
+            let mut visited = 0;
+            entry.inspect_material_in(&operation, 1, |location, origin, choice| {
+                assert_eq!(location.node, second);
+                assert_eq!((origin.token, origin.choice), (1, visited));
+                match (visited, choice) {
+                    (0, CarriedChoice::Unreadable(timestamp::CarriedCause::Pkix(cause))) => {
+                        assert!(!cause.is_resource())
+                    }
+                    (1, CarriedChoice::Crl(value)) => list = Some(value),
+                    (
+                        2,
+                        CarriedChoice::Ocsp {
+                            basic: Ok(Some(value)),
+                            ..
+                        },
+                    ) => basic = Some(value),
+                    _ => panic!("unexpected choice"),
+                }
+                visited += 1;
+                Ok(())
+            })?;
+            assert_eq!(visited, 3);
+            Ok::<_, timestamp::CarriedError<_, _, _>>((list.unwrap(), basic.unwrap()))
+        })
+        .unwrap();
+    let bytes = sources[1].bytes().as_ptr_range();
+    assert_eq!(list.as_bytes(), crl);
+    assert!(bytes.contains(&list.as_bytes().as_ptr()));
+    assert!(bytes.contains(&basic.as_bytes().as_ptr()));
+    drop((list, basic));
+    drop(sources);
+    assert_eq!(work.used(), held);
+    let prepared = prepare::prepare(&access, 0, unsigned::Requirements::Archival, None).unwrap();
+    assert!(matches!(
+        timestamp::with_tokens(&xml, &prepared, &operation, TokenProfile::Etsi, |_, _| Ok::<_, ()>(())),
+        Err(TokenPipelineError::Token { location, .. }) if location.node == first
+    ));
+}
+
+#[test]
+fn inspected_entry_propagates_query_and_visitor_refusals() {
+    // A direct inspection entry pays for the later query even when the
+    // producing operation has room. Visitor failure preserves its coordinates.
+    let (mut xml, _, _) = token_pipeline_tree();
+    xml.binary = inspection_token_with_choices(&[0x30, 0], 3);
+    let work = funded();
+    let parser = Parser::der(work.clone());
+    let operation = parser.read(&[], 0).unwrap();
+    let limited = Parser::new(
+        structured_asn1::Encoding::Der,
+        structured_asn1::Limits {
+            max_work: 0,
+            ..structured_asn1::Limits::default()
+        },
+        funded(),
+    );
+    let denied = limited.read(&[], 0).unwrap();
+    let access = Access::new(&xml, xml.snapshot(), &work);
+    let bound = binding::bind(&access, &container::locate(&access, 0).unwrap()).unwrap();
+    let mut token = 0;
+    extended::inspect_timestamps(&access, &bound, ReferenceSyntax::V2, |property, _| {
+        property.inspect_tokens(&xml, &operation, timestamp::TokenProfile::Etsi, |_| false, |location, _, reading| {
+            let timestamp::TokenInspection::Encoded(entry) = reading else { panic!("expected token") };
+            let refused = entry.inspect_material_in(&denied, token, |_, _, _| panic!("unfunded")).unwrap_err();
+            assert_eq!(refused.location, location);
+            assert_eq!(refused.origin.token, token);
+            assert!(matches!(refused.cause, timestamp::CarriedCause::Encoding(cause) if cause.is_resource()));
+            let stopped = entry.inspect_material_in(&operation, token, |_, _, _| Err(MemoryError::WorkExceeded)).unwrap_err();
+            assert_eq!(stopped.location, location);
+            assert_eq!((stopped.origin.token, stopped.origin.choice), (token, 0));
+            assert!(matches!(stopped.cause, timestamp::CarriedCause::Resource(MemoryError::WorkExceeded)));
+            token += 1;
+            Ok::<_, ()>(())
+        })
+    }).unwrap();
+    assert_eq!(token, 2);
+}
+
+#[test]
 fn inspection_preserves_failed_property_and_token_ordinals() {
     // Duplicate singleton tokens invalidate the property, even when one
     // parses. A later archive must keep its position and its own bytes.

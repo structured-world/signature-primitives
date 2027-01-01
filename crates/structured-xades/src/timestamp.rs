@@ -43,7 +43,7 @@ pub use selection::{
     requirements_with_counters,
 };
 pub use tokens::{
-    EncodingConformance, Property, TokenEntry, TokenInspection, TokenPipelineError,
+    EncodingConformance, Property, RetainedToken, TokenEntry, TokenInspection, TokenPipelineError,
     TokenPipelineResult, TokenProfile, TokenReading, TokenSource, TokenView, with_counter_tokens,
     with_extended_tokens, with_tokens,
 };

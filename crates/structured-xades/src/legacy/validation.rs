@@ -235,18 +235,49 @@ fn entries<X: Xml, W: Work>(
     prepared: &Prepared<X>,
     uri: old::HashDataUri,
 ) -> ValidationResult<OwnedVec<Occurrence<X>>, X> {
+    let mut output = access.execution().vector();
+    walk(access, prepared, uri, |node, _, _, entry| {
+        output.try_push(entry.map_err(ValidationError::Input)?)
+            .map_err(|cause| resource(node, cause))
+    })?;
+    Ok(output.into_owned())
+}
+
+/// Inspect each original historical timestamp property, including malformed
+/// occurrences, in the same order as the strict inventory. The ordinal counts
+/// every timestamp, including unresolved XML tokens. A successful reading
+/// belongs to the original prepared signature and retains its full context.
+///
+/// # Errors
+/// A foreign or changed source, access refusal, resource error or visitor
+/// refusal terminates traversal. Earlier visitor effects are retained.
+pub fn inspect_timestamps<X: Xml, W: Work>(
+    access: &Access<'_, X, W>,
+    prepared: &Prepared<X>,
+    uri: old::HashDataUri,
+    mut visit: impl FnMut(X::Id, usize, Role, timestamp::InputResult<Occurrence<X>, X>) -> Result<(), MemoryError>,
+) -> ValidationResult<(), X> {
+    walk(access, prepared, uri, |node, ordinal, role, entry| {
+        visit(node, ordinal, role, entry).map_err(|cause| resource(node, cause))
+    })
+}
+
+fn walk<X: Xml, W: Work>(
+    access: &Access<'_, X, W>,
+    prepared: &Prepared<X>,
+    uri: old::HashDataUri,
+    mut visit: impl FnMut(X::Id, usize, Role, timestamp::InputResult<Occurrence<X>, X>) -> ValidationResult<(), X>,
+) -> ValidationResult<(), X> {
     let layout = prepared.binding().containers();
     let root = Location {
         snapshot: layout.snapshot(),
         node: layout.signature(),
     };
     admit(access, root)?;
-    let mut output = access.execution().vector();
+    let mut ordinal = 0;
     for property in prepared.signed_objects().iter().chain(prepared.unsigned()) {
         charge::<X, W>(access.execution(), property.node)?;
-        if old::role(property.name).is_none() {
-            continue;
-        }
+        let Some(role) = old::role(property.name) else { continue };
         let entry = match prepared.profile() {
             Profile::V111 => old::HashDataStamp::read(access, prepared, property.node, uri)
                 .map(Occurrence::HashData),
@@ -254,14 +285,14 @@ fn entries<X: Xml, W: Work>(
             Profile::PreEn => {
                 old::read_pre_en(access, prepared, property.node).map(Occurrence::PreEn)
             }
+        };
+        if let Err(cause) = &entry && !cause.is_local_syntax() {
+            return Err(ValidationError::Input(entry.err().expect("non-local failure")));
         }
-        .map_err(ValidationError::Input)?;
-        output
-            .try_push(entry)
-            .map_err(|cause| resource(property.node, cause))?;
+        visit(property.node, ordinal, role, entry)?;
+        ordinal += 1;
     }
-    admit(access, root)?;
-    Ok(output.into_owned())
+    admit(access, root)
 }
 
 impl<X: Xml> Inventory<'_, X> {

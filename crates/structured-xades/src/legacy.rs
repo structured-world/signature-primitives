@@ -19,7 +19,7 @@ pub use signer::{
 };
 pub use validation::{
     CheckResult, Inventory, Occurrence, ValidationError, ValidationResult, inventory,
-    inventory_with_counters,
+    inspect_timestamps, inventory_with_counters,
 };
 pub use validation::{CredentialError, CredentialResult, check_credentials};
 

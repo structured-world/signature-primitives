@@ -154,6 +154,22 @@ pub enum InputError<E, N> {
     },
 }
 
+impl<E, N> InputError<E, N> {
+    // Only a local grammar error leaves the containing traversal usable.
+    // Changes of snapshot, foreign inputs and owner refusals are terminal.
+    pub(crate) fn is_local_syntax(&self) -> bool {
+        matches!(
+            self,
+            Self::Child(ChildError::Text { .. })
+                | Self::Missing { .. }
+                | Self::Unexpected { .. }
+                | Self::Duplicate { .. }
+                | Self::Order { .. }
+                | Self::ReferencedData { .. }
+        )
+    }
+}
+
 /// XML-owned canonicalization and reference replay, using the actual source view.
 ///
 /// Each call rejects foreign/stale identities at access and enforces both XML

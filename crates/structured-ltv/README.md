@@ -65,6 +65,8 @@ under the query that performs it; retained facts are never prepaid work.
   An unusable CRL with a noncritical issuing distribution point does not
   discard other sources. `Assessment::expiry_evidence` reports whether the
   deciding post-expiry assertions cover every revocation reason.
+  `Assessment::disagreeing` lists the statements that contradict the deciding
+  ones, including those that a proven revocation leaves out of the status.
   Trust anchors, configured responders, acquisition and freshness policy
   remain explicit caller inputs.
 - `validation::long_term` runs EN 319 102-1 clause 5.6 over proof-of-existence

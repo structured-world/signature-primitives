@@ -332,8 +332,7 @@ impl TableAllocator {
 /// Runs one growth of `owner`'s table with `execution` admitting its work.
 ///
 /// Admission happens inside the allocator, in one `charge_work` call per
-/// block, so a key's `Hash` spending the same execution sees the real
-/// remainder. The scope is cleared on return and on unwind.
+/// block. The scope is cleared on return and on unwind.
 pub(super) fn scoped<T, R>(
     owner: &mut T,
     allocator: fn(&T) -> &TableAllocator,

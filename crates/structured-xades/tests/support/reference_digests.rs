@@ -456,9 +456,7 @@ fn certificate_catalogue_does_not_hash_unreferenced_crls() {
         let mut costs = [0; 2];
         for (unrelated, cost) in [0, 32].into_iter().zip(&mut costs) {
             // Both catalogues retain four certificate occurrences and four
-            // references. A single distinct certificate keeps the two
-            // independently seeded caches free of unequal-key collisions,
-            // whose paid equality checks would change the Work difference.
+            // references, so only the unrelated CRLs can change the cost.
             let mut xml = complete_catalogue_fixture(leaf, leaf);
             if unrelated != 0 {
                 let values = add(&mut xml, 7, XADES, "RevocationValues");

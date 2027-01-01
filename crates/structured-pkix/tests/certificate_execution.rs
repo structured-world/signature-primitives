@@ -45,9 +45,6 @@ fn empty_subject_san_lookup_cannot_bypass_producing_work() {
         seq(&[tlv(23, b"240101000000Z"), tlv(23, b"300101000000Z")]),
         seq(&[]),
         seq(&[algorithm.clone(), tlv(3, &[0, 1])]),
-        // The only extension: the duplicate-extension set then holds one key and
-        // never compares hash-tag candidates, whose count depends on the map's
-        // random hasher seed. A second extension would make the work vary.
         tlv(0xa3, &seq(&[san])),
     ]);
     let encoded = seq(&[tbs, algorithm, tlv(3, &[0, 1])]);

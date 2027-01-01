@@ -3030,20 +3030,35 @@ fn assert_archive_census_refusal(
     use structured_xades::timestamp;
     // Deriving the archive actor mask is current-query work/storage, not
     // credit from the already retained complete counter catalogue.
-    // A fresh map uses a fresh randomized hasher: equality-candidate work can
-    // differ, so another map's measured cost minus one is NOT an exact boundary.
-    // Exercise the deterministic dispatch boundary, preserving its exact cause.
-    let denied = super::Memory::new(super::Arc::new(
-        structured_asn1::memory::MemoryAccount::new(65_536, 0),
-    ));
+    // The measured cost is its exact boundary; no work at all is refused at the
+    // dispatch itself, preserving the exact cause.
+    let account = |work| {
+        super::Memory::new(super::Arc::new(
+            structured_asn1::memory::MemoryAccount::new(65_536, work),
+        ))
+    };
+    let query = |account: &super::Memory| {
+        timestamp::requirements_with_counters(
+            &Access::new(xml, xml.snapshot(), account),
+            prepared,
+            stamps,
+            selection,
+        )
+        .map(drop)
+    };
     let held = memory.used();
-    let result = timestamp::requirements_with_counters(
-        &Access::new(xml, xml.snapshot(), &denied),
-        prepared,
-        stamps,
-        selection,
+    let measured = account(1 << 24);
+    query(&measured).unwrap();
+    let cost = measured.work_used();
+    query(&account(cost)).unwrap();
+    let short = account(cost - 1);
+    assert!(
+        query(&short).is_err(),
+        "one unit less completed the same query"
     );
-    let Err(cause) = result else {
+    assert_eq!(short.used(), 0);
+    let denied = account(0);
+    let Err(cause) = query(&denied) else {
         panic!("zero-work query consumed a retained counter census");
     };
     assert!(

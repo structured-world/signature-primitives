@@ -130,9 +130,8 @@ fn generic_lazy_extension_keeps_origin_and_query_depth_before_scalar_decoding() 
 #[test]
 fn eku_storage_and_copy_work_cannot_bypass_producing_local_ceiling() {
     // The global work observed on a successful full read includes all actual
-    // catalogue allocations. Use one repeatedly queried key so randomized hash
-    // collision counts cannot vary between the two measurements. A local ceiling
-    // one unit below the total must refuse rather than fund storage via Memory.
+    // catalogue allocations. A local ceiling one unit below the total must
+    // refuse rather than fund storage via Memory.
     let bytes = catalogue();
     let measured = Memory::new(Arc::new(MemoryAccount::new(1 << 20, 1 << 24)));
     let parser = Parser::ber(measured.clone());

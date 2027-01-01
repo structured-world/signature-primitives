@@ -229,6 +229,12 @@ cover its non-allocating Borrow operation. Query hashing, control probes and
 every actual candidate comparison use current work before execution. Refusal
 is an error, never successful absence. The original account and table stay put.
 
+Equal operations on equal keys charge equal work in every `OwnedMap`: a budget
+that completed an operation once completes it again. Each map hashes under its
+own random seed, but only keys with the same full hash are compared, and growth
+reuses stored hashes. The seed does decide the order of `try_iter` and
+`try_retain`; a result or cost that must repeat needs an order of its own.
+
 `OwnedMap::get_mut_borrowed` and `remove_borrowed` query retained keys through
 `Borrow<Q>` under the supplied current Work. They share the canonical lookup's
 Hash/Eq and paid hashing/probing/comparison contract, with no owned query,

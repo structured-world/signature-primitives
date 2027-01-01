@@ -18,6 +18,7 @@ use structured_xades::{
 const OLD:&[u8]=br#"<ASiCManifest xmlns="http://uri.etsi.org/02918/v1.2.1#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><SigReference URI="META-INF/timestamp0.tst"/><DataObjectReference URI="document.bin"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference></ASiCManifest>"#;
 const NEW:&[u8]=br#"<ASiCManifest xmlns="http://uri.etsi.org/02918/v1.2.1#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><SigReference URI="META-INF/timestamp1.tst"/><DataObjectReference URI="document.bin"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference><DataObjectReference URI="META-INF/prior-ASiCArchiveManifest-old.xml" Rootfile="true"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference><DataObjectReference URI="META-INF/timestamp0.tst"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference></ASiCManifest>"#;
 const DROP:&[u8]=br#"<ASiCManifest xmlns="http://uri.etsi.org/02918/v1.2.1#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><SigReference URI="META-INF/timestamp1.tst"/><DataObjectReference URI="META-INF/prior-ASiCArchiveManifest-old.xml" Rootfile="true"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference><DataObjectReference URI="META-INF/timestamp0.tst"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference></ASiCManifest>"#;
+const BARE:&[u8]=br#"<ASiCManifest xmlns="http://uri.etsi.org/02918/v1.2.1#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><SigReference URI="META-INF/timestamp1.tst"/><DataObjectReference URI="META-INF/prior-ASiCArchiveManifest-old.xml" Rootfile="true"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference></ASiCManifest>"#;
 const CYCLE:&[u8]=br#"<ASiCManifest xmlns="http://uri.etsi.org/02918/v1.2.1#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><SigReference URI="META-INF/timestamp1.tst"/><DataObjectReference URI="META-INF/ASiCArchiveManifest.xml" Rootfile="true"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference></ASiCManifest>"#;
 const PLAIN:&[u8]=br#"<ASiCManifest xmlns="http://uri.etsi.org/02918/v1.2.1#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><SigReference URI="META-INF/timestamp0.tst"/><DataObjectReference URI="document.bin"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference></ASiCManifest>"#;
 const SIMPLE:&[u8]=br#"<ASiCManifest xmlns="http://uri.etsi.org/02918/v1.2.1#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><SigReference URI="META-INF/timestamp1.tst"/><DataObjectReference URI="document.bin"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference><DataObjectReference URI="META-INF/timestamp.tst"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></DataObjectReference></ASiCManifest>"#;
@@ -110,13 +111,15 @@ impl Factory for Literal {
             if [OLD, NEW, PLAIN, ALL, SIMPLE].contains(&self.bytes) {
                 object(&mut tree, "document.bin", false);
             }
-            if self.bytes == NEW || self.bytes == DROP {
+            if [NEW, DROP, BARE].contains(&self.bytes) {
                 object(
                     &mut tree,
                     "META-INF/prior-ASiCArchiveManifest-old.xml",
                     true,
                 );
-                object(&mut tree, "META-INF/timestamp0.tst", false);
+                if self.bytes != BARE {
+                    object(&mut tree, "META-INF/timestamp0.tst", false);
+                }
             } else if self.bytes == CYCLE {
                 object(&mut tree, "META-INF/ASiCArchiveManifest.xml", true);
             } else if self.bytes == ALL {
@@ -291,6 +294,47 @@ impl<'v, 's: 'v, S: RangeSource + 's> Visitor<'v, 's, Literal, S> for Retain {
                 .map(structured_asic::xml::producer::Manifest::into_facts)
                 .map_err(|_| 1),
         )
+    }
+}
+
+#[test]
+fn dropped_obligations_keep_their_order_and_cost_in_every_run() {
+    // The newest manifest drops both prior objects. Each run hashes members
+    // under its own seed, which must not reorder findings or change the price.
+    let input = Input::new(
+        zip(&[
+            File::stored(b"META-INF/ASiCArchiveManifest.xml", BARE),
+            File::stored(b"META-INF/timestamp1.tst", b"unchecked"),
+            File::stored(b"document.bin", b"data"),
+            File::stored(b"META-INF/prior-ASiCArchiveManifest-old.xml", OLD),
+            File::stored(b"META-INF/timestamp0.tst", b"unchecked"),
+        ])
+        .bytes,
+        13,
+    );
+    let run = || {
+        let work = memory();
+        let session = Session::new(Limits::default(), work.clone());
+        let archive = finish(Archive::read(&input, &session, &work)).unwrap();
+        let census = Census::read(&archive, &work).unwrap();
+        let mut facts = work.vector();
+        for (member, bytes) in [(0, BARE), (3, OLD)] {
+            let member = archive.member(member, &work).unwrap().unwrap();
+            let read = finish(member.with_xml(&Literal { bytes }, Retain, &work)).unwrap();
+            facts.try_push(read).unwrap();
+        }
+        let graph = Graph::inspect(&census, facts.into_owned(), &work).unwrap();
+        let dropped = graph.findings().iter();
+        let dropped = dropped
+            .filter(|finding| finding.kind == FindingKind::Dropped)
+            .map(|finding| finding.related.unwrap().ordinal())
+            .collect::<Vec<_>>();
+        (dropped, work.work_used())
+    };
+    let first = run();
+    assert_eq!(first.0, [2, 4]);
+    for _ in 0..32 {
+        assert_eq!(run(), first);
     }
 }
 

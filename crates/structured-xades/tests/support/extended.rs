@@ -64,6 +64,10 @@ fn retained_sibling_material_outlives_both_visits() {
     ));
     let (list, basic) = sources[1]
         .with_entry_in(&operation, |entry| {
+            assert!(matches!(
+                entry.source().encoding_conformance(),
+                timestamp::EncodingConformance::Matches
+            ));
             let mut list = None;
             let mut basic = None;
             let mut visited = 0;

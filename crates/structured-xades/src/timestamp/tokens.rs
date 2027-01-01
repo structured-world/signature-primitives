@@ -98,6 +98,36 @@ impl<N: Copy, D: Copy, G: Copy> TokenSource<N, D, G> {
     pub fn bytes(&self) -> &[u8] {
         &self.source.bytes
     }
+}
+
+/// A decoded token awaiting CMS admission. Only a successful reading
+/// exposes the [`TokenSource`] and its encoding verdict.
+pub struct RetainedSource<N, D, G>(TokenSource<N, D, G>);
+
+impl<N: Copy, D: Copy, G: Copy> RetainedSource<N, D, G> {
+    /// Original decoded bytes, including those of an unreadable token.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
+    /// Original XML enclosure.
+    #[must_use]
+    pub fn location(&self) -> Location<N, D, G> {
+        self.0.location()
+    }
+
+    /// Ordinal of the original timestamp property, counting failed properties.
+    #[must_use]
+    pub fn stamp_index(&self) -> usize {
+        self.0.stamp_index()
+    }
+
+    /// Original position within the property, including XML placeholders.
+    #[must_use]
+    pub fn token_index(&self) -> usize {
+        self.0.token_index()
+    }
 
     /// Read one retained source under its original limits and this operation.
     /// The entry is scoped to the call. Material inspected through the entry
@@ -111,14 +141,16 @@ impl<N: Copy, D: Copy, G: Copy> TokenSource<N, D, G> {
         operation: &Reader<'source>,
         visit: impl FnOnce(TokenEntry<'_, 'source, N, D, G>) -> Result<R, VE>,
     ) -> Result<R, TokenPipelineError<core::convert::Infallible, VE, N, D, G>> {
-        let reading = self.read_token(operation)?;
+        let reading = self.0.read_token(operation)?;
         visit(TokenEntry {
-            source: self,
+            source: &self.0,
             reading: &reading,
         })
         .map_err(TokenPipelineError::Visitor)
     }
+}
 
+impl<N: Copy, D: Copy, G: Copy> TokenSource<N, D, G> {
     fn read_token<'source, E, VE>(
         &'source self,
         operation: &Reader<'source>,
@@ -298,9 +330,19 @@ pub struct Property<'a, N, D, G> {
 }
 
 /// One source occurrence before CMS parsing. Only `Encoded` owns bytes.
+/// A pending source cannot assert that its original encoding matched.
+///
+/// ```compile_fail,E0599
+/// use structured_xades::timestamp::RetainedToken;
+/// fn premature(token: RetainedToken<usize, u8, u8, ()>) {
+///     if let RetainedToken::Encoded(source) = token {
+///         let _verdict = source.encoding_conformance();
+///     }
+/// }
+/// ```
 pub enum RetainedToken<N, D, G, E> {
     /// Original funded bytes with their parser, profile and XML location.
-    Encoded(TokenSource<N, D, G>),
+    Encoded(RetainedSource<N, D, G>),
     /// An XML timestamp, outside the encapsulated-token numbering.
     Xml,
     /// Unknown or unsupported encoding declaration.
@@ -387,7 +429,9 @@ impl<N: Copy, D: Copy, G: Copy> Property<'_, N, D, G> {
             is_malformed,
             |location, ordinal, retained| {
                 let result = match retained {
-                    RetainedToken::Encoded(source) => match source.read_token(operation) {
+                    RetainedToken::Encoded(RetainedSource(source)) => match source
+                        .read_token(operation)
+                    {
                         Ok(reading) => visit(
                             location,
                             ordinal,
@@ -422,7 +466,7 @@ impl<N: Copy, D: Copy, G: Copy> Property<'_, N, D, G> {
     }
 
     /// Like [`Self::inspect_tokens`], but transfer each decoded source to the
-    /// visitor for later [`TokenSource::with_entry_in`]. The ordinal is local
+    /// visitor for later [`RetainedSource::with_entry_in`]. The ordinal is local
     /// to this property. Count all non-XML outcomes across properties for
     /// [`TokenEntry::inspect_material_in`], even if a source cannot be read.
     ///
@@ -505,7 +549,11 @@ impl<N: Copy, D: Copy, G: Copy> Property<'_, N, D, G> {
                 }
                 Err(cause) => return Err(cause),
             };
-            visit(location, ordinal, RetainedToken::Encoded(source))?;
+            visit(
+                location,
+                ordinal,
+                RetainedToken::Encoded(RetainedSource(source)),
+            )?;
             admit(&access, node)
         };
         if let Some(tokens) = self.tokens {
@@ -876,7 +924,7 @@ fn declaration_conformance<X: Xml, VE>(
     } else if declared == PkiEncoding::Cer {
         Ok(EncodingConformance::Unchecked(declared))
     } else {
-        // Only exposed after the entire actual pool has parsed.
+        // Only exposed through a successfully parsed token.
         Ok(EncodingConformance::Matches)
     }
 }

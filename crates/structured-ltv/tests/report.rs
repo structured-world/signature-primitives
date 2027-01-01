@@ -376,21 +376,38 @@ fn malformed_or_dangling_inputs_never_publish_partial_results() {
 
 #[test]
 fn budget_is_exact_and_retained_until_drop() {
-    // All persistent and temporary storage is covered and returned on
-    // failure. A later source lookup must admit its own work.
-    let objects = [CERTIFICATE, LIST, TOKEN];
+    // One top-level signature excludes seed-dependent candidate comparisons.
+    // A later source lookup must still admit its own work.
     let signatures = [SIGNATURE];
-    let links = [LINK];
     let baseline = work(1 << 20, usize::MAX);
-    let report = build(&objects, &signatures, &links, &baseline).unwrap();
+    let report = build(&[], &signatures, &[], &baseline).unwrap();
     let units = baseline.work_used();
     assert!(baseline.used() > 0);
-    assert_eq!(report.id(CERT, &work(0, 0)), Err(MemoryError::WorkExceeded));
+    assert_eq!(report.id(SIG, &work(0, 0)), Err(MemoryError::WorkExceeded));
     drop(report);
     assert_eq!(baseline.used(), 0);
     let exact = work(1 << 20, units);
-    drop(build(&objects, &signatures, &links, &exact).unwrap());
-    for (bytes, cost) in [(0, units), (1 << 20, units - 1)] {
+    drop(build(&[], &signatures, &[], &exact).unwrap());
+    assert_eq!(exact.work_used(), units);
+    assert_eq!(exact.used(), 0);
+    let short = work(1 << 20, units - 1);
+    assert!(matches!(
+        build(&[], &signatures, &[], &short),
+        Err(Error::Resource(MemoryError::WorkExceeded))
+    ));
+    assert_eq!(short.used(), 0);
+
+    // The full catalogue must release its storage even when admission
+    // fails partway through construction. Later probes can cost extra work.
+    let objects = [CERTIFICATE, LIST, TOKEN];
+    let links = [LINK];
+    let full = work(1 << 20, usize::MAX);
+    let report = build(&objects, &signatures, &links, &full).unwrap();
+    assert!(full.used() > 0);
+    assert_eq!(report.id(CERT, &work(0, 0)), Err(MemoryError::WorkExceeded));
+    drop(report);
+    assert_eq!(full.used(), 0);
+    for (bytes, cost) in [(0, usize::MAX), (1 << 20, units)] {
         let short = work(bytes, cost);
         assert!(matches!(
             build(&objects, &signatures, &links, &short),

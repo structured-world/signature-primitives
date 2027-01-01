@@ -114,13 +114,27 @@ keeps its ordinal and role even if its grammar fails. Within the visitor,
 selected CMS or ETSI profile. It distinguishes XML placeholders, unsupported
 encodings, lexical decoding failures and malformed CMS from readable tokens.
 Classify only lexical errors as local. Resource, source and generation
-failures stop traversal. Use the complete inventory for proof and coverage.
+failures stop traversal. Use the complete inventory for obligations across
+the signature.
+
+For deferred checks, `legacy::retain_timestamps` and
+`extended::retain_timestamps` transfer each inspected property to the visitor.
+Use `property()` for token access before consuming `into_reading()`. This
+returns the original local error or a historical `legacy::BoundOccurrence`
+or extended `timestamp::Timestamp`. A historical reading keeps its original
+`Prepared` signature. Its `check_actor_from` and `archive_coverage` use the
+same input as the strict inventory, including any malformed neighbour
+selected by the archive. Coverage alone does not authenticate a timestamp.
 
 To keep CRLs or OCSP responses after a visit, call `Property::retain_tokens`
 instead. Save each `RetainedToken::Encoded` source with its position among
 all encapsulated tokens of the signature. Count failed declarations, decode
 errors and malformed CMS in that position, and skip XML placeholders.
-Call `RetainedSource::with_entry_in` on each saved source. Only a successfully
+Call `RetainedSource::with_entry_in` for a single visit. To collect TSA
+certificates before checking any timestamp, first freeze the sources, then
+keep each successful `RetainedSource::read_in` result alongside them.
+`RetainedReading::entry()` borrows the same parsed CMS for material inspection
+and verification without additional parsing or allocation. Only a successfully
 parsed entry exposes the encoding verdict. A non-terminal
 `TokenPipelineError::Token` identifies an unreadable CMS occurrence.
 On success, `TokenEntry::inspect_material_in` accepts the operation and

@@ -293,11 +293,54 @@ pub fn inspect_timestamps<X: Xml, W: Work, V>(
         &timestamp::InputResult<Timestamp<X>, X>,
     ) -> Result<(), V>,
 ) -> timestamp::InspectionResult<Error<X::Error, X::Id>, V> {
+    retain_timestamps(access, bound, syntax, |item| {
+        visit(item.property(), &item.reading)
+    })
+}
+
+/// One extended property with its original position and owned grammar result.
+pub struct InspectedTimestamp<X: Xml> {
+    root: Location<X::Id, X::Document, X::Generation>,
+    node: X::Id,
+    role: Role,
+    ordinal: usize,
+    reading: timestamp::InputResult<Timestamp<X>, X>,
+}
+
+impl<X: Xml> InspectedTimestamp<X> {
+    /// Inspect or retain tokens even if the enclosing property is malformed.
+    #[must_use]
+    pub fn property(&self) -> timestamp::Property<'_, X::Id, X::Document, X::Generation> {
+        timestamp::Property {
+            root: self.root,
+            node: self.node,
+            role: self.role,
+            ordinal: self.ordinal,
+            tokens: self.reading.as_ref().ok().map(timestamp::Stamp::tokens),
+            namespace: XADES,
+            xml_token: false,
+        }
+    }
+
+    /// Move the original timestamp or its local error out for later use.
+    pub fn into_reading(self) -> timestamp::InputResult<Timestamp<X>, X> {
+        self.reading
+    }
+}
+
+/// Like [`inspect_timestamps`], transferring each reading to the visitor.
+/// A collection of readable properties cannot establish complete obligations.
+pub fn retain_timestamps<X: Xml, W: Work, V>(
+    access: &Access<'_, X, W>,
+    bound: &Selected<X>,
+    syntax: ReferenceSyntax,
+    mut visit: impl FnMut(InspectedTimestamp<X>) -> Result<(), V>,
+) -> timestamp::InspectionResult<Error<X::Error, X::Id>, V> {
     let layout = bound.containers();
     let mut ordinal = 0;
     walk(access, bound, syntax, |node, item| {
         if let Item::Timestamp(role, reading) = item {
-            let property = timestamp::Property {
+            let item = InspectedTimestamp {
                 root: Location {
                     snapshot: layout.snapshot(),
                     node: layout.signature(),
@@ -305,11 +348,9 @@ pub fn inspect_timestamps<X: Xml, W: Work, V>(
                 node,
                 role,
                 ordinal,
-                tokens: reading.as_ref().ok().map(timestamp::Stamp::tokens),
-                namespace: XADES,
-                xml_token: false,
+                reading,
             };
-            visit(property, &reading).map_err(timestamp::InspectionError::Visitor)?;
+            visit(item).map_err(timestamp::InspectionError::Visitor)?;
             ordinal += 1;
         }
         Ok::<_, timestamp::InspectionError<Error<X::Error, X::Id>, V>>(())

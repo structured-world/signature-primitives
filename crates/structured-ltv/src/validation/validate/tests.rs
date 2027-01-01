@@ -1294,6 +1294,55 @@ fn undecided_revocation_is_indeterminate_and_says_why() {
     }
 }
 
+// Step 4(e) retries before step 8 can return a terminal issuer failure.
+// The last path must retain the actual reason for the unresolved status.
+#[test]
+fn retry_unresolved_signer_before_issuer_validity() {
+    let issuers = [RevocationIssuer {
+        not_before: day(2024, 1, 1),
+        not_after: day(2025, 1, 1),
+    }];
+    let paths = [
+        Path {
+            revocation_issuers: &issuers,
+            ..GOOD
+        },
+        GOOD,
+    ];
+    for (status, reason) in [
+        (Status::Unknown { basis: 0 }, Custom::RevocationUnknown),
+        (
+            Status::Conflict {
+                first: 0,
+                second: 1,
+            },
+            Custom::RevocationConflict,
+        ),
+        (
+            Status::PartialReasons {
+                basis: 0,
+                covered: structured_pkix::crl::Reasons::NONE,
+            },
+            Custom::RevocationReasonsUncovered,
+        ),
+        (
+            Status::Uncertain(structured_pkix::temporal::Uncertainty::OutsideCoverage),
+            Custom::TimeUncertain,
+        ),
+        (
+            Status::HeldOrRevoked { basis: 0 },
+            Custom::RevocationHeldOrRevoked,
+        ),
+    ] {
+        let mut input = facts();
+        input.paths = &paths;
+        input.signer.as_mut().unwrap().revocation = status;
+        let result = run(&input);
+        assert_eq!(result.path, Some(1), "{status:?}");
+        assert_eq!(result.sub, Some(SubIndication::Custom(reason)));
+    }
+}
+
 /// 5.2.6.4: each way a chain can fall short has its sub-indication and
 /// names the path, and an authority revoked is `REVOKED_CA_NO_POE`.
 #[test]

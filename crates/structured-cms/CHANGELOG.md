@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.1](https://github.com/structured-world/signature-primitives/compare/v0.36.0...v0.36.1) - 2027-01-01
+
+### Added
+
+- *(xades)* inspect carried revocation choices ([#487](https://github.com/structured-world/signature-primitives/pull/487))
+
+### Other
+
+- *(ltv)* isolate exact report work from probes ([#490](https://github.com/structured-world/signature-primitives/pull/490))
+
 ## [0.36.0](https://github.com/structured-world/signature-primitives/compare/v0.35.9...v0.36.0) - 2027-01-01
 
 ### Added

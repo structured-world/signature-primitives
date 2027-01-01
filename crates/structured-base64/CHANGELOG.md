@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.1](https://github.com/structured-world/signature-primitives/compare/structured-base64-v0.37.0...structured-base64-v0.37.1) - 2027-01-01
+
+### Added
+
+- *(xades)* check timestamps independently ([#499](https://github.com/structured-world/signature-primitives/pull/499))
+
 ## [0.37.0](https://github.com/structured-world/signature-primitives/compare/structured-base64-v0.36.2...structured-base64-v0.37.0) - 2027-01-01
 
 ### Added

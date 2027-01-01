@@ -1,4 +1,6 @@
 //! Real timestamp arithmetic, original signature input, and source-bound stages.
+#[path = "timestamps/content.rs"]
+mod content;
 #[path = "support/crl.rs"]
 mod crl_fixture;
 mod support;

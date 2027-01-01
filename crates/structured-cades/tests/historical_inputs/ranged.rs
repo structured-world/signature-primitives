@@ -4,23 +4,15 @@ mod file;
 
 use super::*;
 use core::num::NonZeroUsize;
-use file::{File, finish};
+use file::{File, Suspending, finish, path};
 use std::sync::Arc;
-use structured_asn1::{
-    Reader,
-    memory::{Memory, MemoryAccount},
-};
+use structured_asn1::memory::{Memory, MemoryAccount};
 use structured_cades::timestamp::historical::{HistoricalChecked, RangedHistoricalInput};
 use structured_cms::{
     signed::ranged::Message,
     verify::{ContentMode, DocumentBatch},
 };
-use structured_ltv::pki::{self, CheckedPath, PathOutcome};
-use structured_pkix::{
-    Certificate,
-    path::{Anchor, Interval, Policy, ValidationBounds, ValidationContext},
-    temporal::LeapTable,
-};
+use structured_pkix::{Certificate, temporal::LeapTable};
 
 const EDITIONS: [Edition; 3] = [Edition::Rfc3126, Edition::Ts101733V151, Edition::Rfc5126];
 
@@ -102,33 +94,6 @@ fn archived(
         &token,
     ));
     shape(&fixture.message(&unsigned, detached, false))
-}
-
-fn path<'d>(
-    tsa: &'d Certificate<'d>,
-    root: &'d Certificate<'d>,
-    operation: &Reader<'d>,
-    oracle: &Oracle,
-) -> (CheckedPath<'d>, Interval) {
-    let interval = Interval::between(
-        tsa.tbs().validity().not_before().seconds(),
-        tsa.tbs().validity().not_after().seconds(),
-    );
-    let context = ValidationContext {
-        execution: &operation.execution(),
-        interval,
-        policy: Policy::default(),
-        bounds: ValidationBounds::default(),
-        verifier: oracle,
-        watch: &(),
-        recognizer: &(),
-    };
-    let PathOutcome::Accepted(path) =
-        pki::check_path(&[tsa], Anchor::from_certificate(root), &context).unwrap()
-    else {
-        panic!("real TSA path");
-    };
-    (path, interval)
 }
 
 #[expect(
@@ -288,22 +253,6 @@ fn ranged(
         .map_err(shown)?;
         Ok(Facts::of(&checked))
     })
-}
-
-/// Detached content arriving in two parts with a suspension between them.
-struct Suspending<'a>(&'a [u8]);
-impl structured_cms::stream::AsyncSource for Suspending<'_> {
-    type Error = &'static str;
-    async fn stream<'q, W: Work + 'q, R: Receiver + 'q>(
-        &'q mut self,
-        receiver: &'q mut R,
-        _: &'q W,
-    ) -> Result<(), Self::Error> {
-        let (head, tail) = self.0.split_at(self.0.len() / 2);
-        receiver.write(head).map_err(|_| "receiver")?;
-        core::future::ready(()).await;
-        receiver.write(tail).map_err(|_| "receiver")
-    }
 }
 
 #[test]

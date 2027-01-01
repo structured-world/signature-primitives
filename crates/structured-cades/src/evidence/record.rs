@@ -1,5 +1,5 @@
 //! Bind complete RFC4998 execution to the actual CMS object and `CAdES` paths.
-use super::{CmsObject, ObjectError, View};
+use super::{ObjectError, RangedObjectError, View};
 use crate::{
     Error,
     basic::PathRestriction,
@@ -14,11 +14,13 @@ use core::{
 use structured_asn1::{
     Element, Reader,
     memory::{Execution, OwnedVec, Work},
+    range::RangeSource,
 };
 use structured_cms::{
-    evidence::{ArchiveTimeStamp, Membership, verify as ers},
+    evidence::{ArchiveTimeStamp, AsyncStreams, Membership, verify as ers},
     provider::SignatureProvider,
-    stream::{Receiver, Source},
+    signed::ranged::Message,
+    stream::{AsyncSource, Receiver, Source},
     timestamp::TokenExtension,
     verify::{BoundContent, NoContent},
 };
@@ -52,23 +54,45 @@ pub trait Authorities<'d> {
 }
 
 /// Original whole-object/explicit detached acquisition failure.
+///
+/// `C` is the CMS object's own refusal: [`ObjectError`] for a message in
+/// memory, [`RangedObjectError`] for one whose content stays in its source.
 #[derive(Debug)]
-pub enum SourceError<E> {
+pub enum SourceError<E, C = ObjectError> {
     /// Exact adapted CMS framing/source refusal.
-    Cms(ObjectError),
+    Cms(C),
     /// Exact caller-supplied separate signed-content refusal.
     Detached(E),
 }
-enum Object<'s, 'a, 'd, S> {
-    Cms(&'s mut CmsObject<'a, 'd>),
+enum Object<'s, C, S> {
+    Cms(&'s mut C),
     Detached(&'s mut S),
 }
-impl<S: Source> Source for Object<'_, '_, '_, S> {
-    type Error = SourceError<S::Error>;
+impl<C: Source, S: Source> Source for Object<'_, C, S> {
+    type Error = SourceError<S::Error, C::Error>;
     fn stream<W: Work>(&mut self, out: &mut impl Receiver, work: &W) -> Result<(), Self::Error> {
         match self {
             Self::Cms(source) => source.stream(out, work).map_err(SourceError::Cms),
             Self::Detached(source) => source.stream(out, work).map_err(SourceError::Detached),
+        }
+    }
+}
+impl<C: AsyncSource, S: AsyncSource> AsyncSource for Object<'_, C, S> {
+    type Error = SourceError<S::Error, C::Error>;
+    async fn stream<'q, W: Work + 'q, R: Receiver + 'q>(
+        &'q mut self,
+        receiver: &'q mut R,
+        execution: &'q W,
+    ) -> Result<(), Self::Error> {
+        match self {
+            Self::Cms(source) => source
+                .stream(receiver, execution)
+                .await
+                .map_err(SourceError::Cms),
+            Self::Detached(source) => source
+                .stream(receiver, execution)
+                .await
+                .map_err(SourceError::Detached),
         }
     }
 }
@@ -224,7 +248,7 @@ impl<'prepared, 'm, 'd, 'path> Verified<'_, 'prepared, 'm, 'd, 'path> {
 
 /// Source/profile/common failures stay distinct; no successful partial record.
 #[derive(Debug)]
-pub enum CheckError<SE, PE, RE, AE, HE> {
+pub enum CheckError<SE, PE, RE, AE, HE, C = ObjectError> {
     /// Wrong placement/source/recipe or current processing refusal.
     Selection(Error),
     /// Actual previous/current source binding refusal.
@@ -234,21 +258,23 @@ pub enum CheckError<SE, PE, RE, AE, HE> {
     /// Original caller path selection failure.
     Authority(AE),
     /// Unmodified whole common record failure, including `CAdES` ESS restrictions.
-    Record(
-        ers::VerificationError<
-            SourceError<SE>,
-            PE,
-            RE,
-            SelectionError<AE>,
-            HE,
-            ProfileError<PE, Error>,
-        >,
-    ),
+    Record(RecordFailure<SE, PE, RE, AE, HE, C>),
 }
+type RecordFailure<SE, PE, RE, AE, HE, C> = ers::VerificationError<
+    SourceError<SE, C>,
+    PE,
+    RE,
+    SelectionError<AE>,
+    HE,
+    ProfileError<PE, Error>,
+>;
 
 /// Complete source-bound record result with independent original failure classes.
-pub type CheckResult<'a, 'm, 'd, 'path, SE, PE, RE, AE, HE> =
-    Result<Checked<'a, 'm, 'd, 'path>, CheckError<SE, PE, RE, AE, HE>>;
+pub type CheckResult<'a, 'm, 'd, 'path, SE, PE, RE, AE, HE, C = ObjectError> =
+    Result<Checked<'a, 'm, 'd, 'path>, CheckError<SE, PE, RE, AE, HE, C>>;
+
+/// Path restrictions found for each token of one record.
+type Restrictions<W> = OwnedVec<Cell<PathRestriction>, W>;
 
 impl<'a, 'm, 'd> View<'a, 'm, 'd> {
     /// Verifies RFC4998 Appendix A's INTERNAL original whole-CMS recipe.
@@ -295,7 +321,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
             authorities,
             utc,
             reference,
-            &mut [Object::<NoContent>::Cms(&mut source)],
+            &mut [Object::<_, NoContent>::Cms(&mut source)],
             Membership::Object,
             recognizes,
             historical,
@@ -347,7 +373,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
             authorities,
             utc,
             reference,
-            &mut [Object::<NoContent>::Cms(&mut source)],
+            &mut [Object::<_, NoContent>::Cms(&mut source)],
             Membership::Object,
             recognizes,
             historical,
@@ -466,6 +492,201 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
         )
     }
 
+    /// Checks as [`Self::check_external`] does, or as
+    /// [`Self::check_external_snapshot`] where `snapshot` is given, over
+    /// detached content whose source may suspend.
+    ///
+    /// # Errors
+    ///
+    /// What those checks refuse. Dropping the future issues no receipt.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the inputs of the check over a source that does not suspend"
+    )]
+    #[expect(
+        clippy::result_large_err,
+        reason = "original acquisition, snapshot and callback causes stay unboxed on refusal"
+    )]
+    pub async fn check_external_async<'path, P, PE, A, S, RE, HE>(
+        &self,
+        envelope: Element<'d>,
+        snapshot: Option<&super::CmsSnapshot<'_, 'd>>,
+        detached: &mut S,
+        provider: &P,
+        operation: &Reader<'d>,
+        authorities: &'path A,
+        utc: &LeapTable<'d>,
+        reference: Instant,
+        recognizes: impl FnMut(usize, &TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
+        historical: impl FnMut(ers::Historical<'_, '_>, &Execution<'_>) -> Result<ers::Decision, HE>,
+    ) -> CheckResult<'a, 'm, 'd, 'path, S::Error, PE, RE, A::Error, HE>
+    where
+        P: for<'scope> SignatureProvider<'scope, Error = PE>,
+        A: Authorities<'d>,
+        S: AsyncSource + BoundContent,
+        'd: 'path,
+    {
+        self.require_kind(Kind::EvidenceRecordExternal)
+            .map_err(CheckError::Selection)?;
+        detached
+            .require(self.prepared.document().message())
+            .map_err(|cause| CheckError::Selection(Error::Cms(cause)))?;
+        let mut source = match snapshot {
+            Some(snapshot) => self
+                .cms_object_snapshot(envelope, snapshot, operation)
+                .map_err(CheckError::Snapshot)?,
+            None => self
+                .cms_object(envelope, operation)
+                .map_err(CheckError::Selection)?,
+        };
+        let covered = source
+            .coverage(self, operation)
+            .map_err(CheckError::Selection)?;
+        self.check_objects_async(
+            covered,
+            provider,
+            operation,
+            authorities,
+            utc,
+            reference,
+            &mut [Object::Cms(&mut source), Object::Detached(detached)],
+            Membership::Group,
+            recognizes,
+            historical,
+        )
+        .await
+    }
+
+    /// Checks as [`Self::check_internal`] does, over a message whose content
+    /// stays in its source. `message` must be the one this preparation was
+    /// read from.
+    ///
+    /// An earlier CMS encoding is compared octet for octet, which needs both
+    /// in memory: use [`Self::check_internal_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::check_internal`] refuses, and a source that failed or
+    /// changed since the message was read. Dropping the future issues no
+    /// receipt.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the inputs of the check over a message in memory"
+    )]
+    #[expect(
+        clippy::result_large_err,
+        reason = "original acquisition and callback causes stay unboxed on refusal"
+    )]
+    pub async fn check_internal_ranged<'path, F, P, PE, A, RE, HE>(
+        &self,
+        message: &Message<'_, F>,
+        provider: &P,
+        operation: &Reader<'d>,
+        authorities: &'path A,
+        utc: &LeapTable<'d>,
+        reference: Instant,
+        recognizes: impl FnMut(usize, &TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
+        historical: impl FnMut(ers::Historical<'_, '_>, &Execution<'_>) -> Result<ers::Decision, HE>,
+    ) -> CheckResult<'a, 'm, 'd, 'path, Infallible, PE, RE, A::Error, HE, RangedObjectError<F::Error>>
+    where
+        F: RangeSource,
+        P: for<'scope> SignatureProvider<'scope, Error = PE>,
+        A: Authorities<'d>,
+        'd: 'path,
+    {
+        self.require_kind(Kind::EvidenceRecordInternal)
+            .map_err(CheckError::Selection)?;
+        let mut source = self
+            .cms_object_ranged(message, operation)
+            .map_err(CheckError::Selection)?;
+        let covered = source
+            .coverage(self, operation)
+            .map_err(CheckError::Selection)?;
+        self.check_objects_async(
+            covered,
+            provider,
+            operation,
+            authorities,
+            utc,
+            reference,
+            &mut [Object::<_, NoContent>::Cms(&mut source)],
+            Membership::Object,
+            recognizes,
+            historical,
+        )
+        .await
+    }
+
+    /// Checks as [`Self::check_external`] does, over a message that stays in
+    /// its source beside its detached content.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::check_external`] refuses, and a message source that failed
+    /// or changed since it was read. Dropping the future issues no receipt.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the inputs of the check over a message in memory"
+    )]
+    #[expect(
+        clippy::result_large_err,
+        reason = "original acquisition and callback causes stay unboxed on refusal"
+    )]
+    pub async fn check_external_ranged<'path, F, P, PE, A, S, RE, HE>(
+        &self,
+        message: &Message<'_, F>,
+        detached: &mut S,
+        provider: &P,
+        operation: &Reader<'d>,
+        authorities: &'path A,
+        utc: &LeapTable<'d>,
+        reference: Instant,
+        recognizes: impl FnMut(usize, &TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
+        historical: impl FnMut(ers::Historical<'_, '_>, &Execution<'_>) -> Result<ers::Decision, HE>,
+    ) -> CheckResult<'a, 'm, 'd, 'path, S::Error, PE, RE, A::Error, HE, RangedObjectError<F::Error>>
+    where
+        F: RangeSource,
+        P: for<'scope> SignatureProvider<'scope, Error = PE>,
+        A: Authorities<'d>,
+        S: AsyncSource + BoundContent,
+        'd: 'path,
+    {
+        self.require_kind(Kind::EvidenceRecordExternal)
+            .map_err(CheckError::Selection)?;
+        detached
+            .require(self.prepared.document().message())
+            .map_err(|cause| CheckError::Selection(Error::Cms(cause)))?;
+        let mut source = self
+            .cms_object_ranged(message, operation)
+            .map_err(CheckError::Selection)?;
+        let covered = source
+            .coverage(self, operation)
+            .map_err(CheckError::Selection)?;
+        self.check_objects_async(
+            covered,
+            provider,
+            operation,
+            authorities,
+            utc,
+            reference,
+            &mut [Object::Cms(&mut source), Object::Detached(detached)],
+            Membership::Group,
+            recognizes,
+            historical,
+        )
+        .await
+    }
+
+    fn require_kind(&self, kind: Kind) -> Result<(), Error> {
+        let required = self.required();
+        if required.kind != kind {
+            return Err(Error::Foreign {
+                at: required.property.span().start,
+            });
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "This single kernel shares actual object/group recipes, provider/path checks and independent history callbacks."
@@ -474,7 +695,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
         clippy::result_large_err,
         reason = "Common ERS failures retain source mapping and opaque callback causes without a new allocation."
     )]
-    fn check_objects<'path, P, PE, A, S, RE, HE>(
+    fn check_objects<'path, P, PE, A, C, S, RE, HE>(
         &self,
         covered: OwnedVec<structured_asn1::Span>,
         provider: &P,
@@ -482,32 +703,120 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
         authorities: &'path A,
         utc: &LeapTable<'d>,
         reference: Instant,
-        objects: &mut [Object<'_, 'a, 'd, S>],
+        objects: &mut [Object<'_, C, S>],
         membership: Membership,
         mut recognizes: impl FnMut(usize, &TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
         mut historical: impl FnMut(ers::Historical<'_, '_>, &Execution<'_>) -> Result<ers::Decision, HE>,
-    ) -> CheckResult<'a, 'm, 'd, 'path, S::Error, PE, RE, A::Error, HE>
+    ) -> CheckResult<'a, 'm, 'd, 'path, S::Error, PE, RE, A::Error, HE, C::Error>
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
         A: Authorities<'d>,
+        C: Source,
         S: Source,
         'd: 'path,
     {
-        let required = self.required();
         let record = self.record().ok_or_else(|| {
             CheckError::Selection(Error::Foreign {
-                at: required.property.span().start,
+                at: self.required().property.span().start,
             })
         })?;
         let plan = record.input_plan(operation).map_err(CheckError::Plan)?;
         let work = operation.execution();
-        let resource = |cause| {
-            CheckError::Selection(Error::resource(
-                cause,
-                FIELD,
-                required.property.span().start,
-            ))
-        };
+        let (selected, restrictions) = self
+            .slots(record, authorities, &work)
+            .map_err(CheckError::Selection)?;
+        let start = self.entry.timestamps.start;
+        let report = plan
+            .verify_with_profile(
+                provider,
+                operation,
+                &selected,
+                utc,
+                reference,
+                objects,
+                membership,
+                |index, extension, execution| recognizes(start + index, extension, execution),
+                |mut facts, execution| {
+                    facts.index += start;
+                    historical(facts, execution)
+                },
+                |index, input| self.restrict(&selected, &restrictions, index, &input, provider),
+            )
+            .map_err(CheckError::Record)?;
+        self.complete_record(report, &selected, &restrictions, covered, operation)
+            .map_err(CheckError::Selection)
+    }
+
+    /// [`Self::check_objects`] over sources that may suspend.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the kernel's inputs over sources that may suspend"
+    )]
+    #[expect(
+        clippy::result_large_err,
+        reason = "original acquisition and callback causes stay unboxed on refusal"
+    )]
+    async fn check_objects_async<'path, P, PE, A, C, S, RE, HE>(
+        &self,
+        covered: OwnedVec<structured_asn1::Span>,
+        provider: &P,
+        operation: &Reader<'d>,
+        authorities: &'path A,
+        utc: &LeapTable<'d>,
+        reference: Instant,
+        objects: &mut [Object<'_, C, S>],
+        membership: Membership,
+        mut recognizes: impl FnMut(usize, &TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
+        mut historical: impl FnMut(ers::Historical<'_, '_>, &Execution<'_>) -> Result<ers::Decision, HE>,
+    ) -> CheckResult<'a, 'm, 'd, 'path, S::Error, PE, RE, A::Error, HE, C::Error>
+    where
+        P: for<'scope> SignatureProvider<'scope, Error = PE>,
+        A: Authorities<'d>,
+        C: AsyncSource,
+        S: AsyncSource,
+        'd: 'path,
+    {
+        let record = self.record().ok_or_else(|| {
+            CheckError::Selection(Error::Foreign {
+                at: self.required().property.span().start,
+            })
+        })?;
+        let plan = record.input_plan(operation).map_err(CheckError::Plan)?;
+        let work = operation.execution();
+        let (selected, restrictions) = self
+            .slots(record, authorities, &work)
+            .map_err(CheckError::Selection)?;
+        let start = self.entry.timestamps.start;
+        let report = plan
+            .verify_async_with_profile(
+                provider,
+                operation,
+                &selected,
+                utc,
+                reference,
+                AsyncStreams(objects),
+                membership,
+                |index, extension, execution| recognizes(start + index, extension, execution),
+                |mut facts, execution| {
+                    facts.index += start;
+                    historical(facts, execution)
+                },
+                |index, input| self.restrict(&selected, &restrictions, index, &input, provider),
+            )
+            .await
+            .map_err(CheckError::Record)?;
+        self.complete_record(report, &selected, &restrictions, covered, operation)
+            .map_err(CheckError::Selection)
+    }
+
+    /// One empty selection and restriction per token, before any check runs.
+    fn slots<'path, A, W: Work + Clone>(
+        &self,
+        record: &structured_cms::evidence::EvidenceRecord<'d>,
+        authorities: &'path A,
+        work: &W,
+    ) -> Result<(Selected<'path, 'd, A>, Restrictions<W>), Error> {
+        let resource = |cause| Error::resource(cause, FIELD, self.required().property.span().start);
         let mut selected = work.vector();
         let mut restrictions = work.vector();
         selected
@@ -528,45 +837,46 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
             start: self.entry.timestamps.start,
             items: RefCell::new(selected.into_owned()),
         };
-        let report = plan
-            .verify_with_profile(
-                provider,
-                operation,
-                &selected,
-                utc,
-                reference,
-                objects,
-                membership,
-                |index, extension, execution| {
-                    recognizes(self.entry.timestamps.start + index, extension, execution)
-                },
-                |mut facts, execution| {
-                    facts.index += self.entry.timestamps.start;
-                    historical(facts, execution)
-                },
-                |index, input| {
-                    let path = selected
-                        .path(
-                            index,
-                            &input.parent.execution(),
-                            required.property.span().start,
-                        )
-                        .map_err(|cause| structured_cms::timestamp::ProfileFailure {
-                            source: structured_cms::timestamp::ProfileSource::Envelope,
-                            cause: ProfileError::Input(cause),
-                        })?;
-                    let restriction = timestamp::Context::profile_rules(&input, path, provider)?;
-                    restrictions[index].set(restriction);
-                    Ok(())
-                },
-            )
-            .map_err(CheckError::Record)?;
-        let mut checked = self
-            .finish_record(report, &selected, &restrictions, operation)
-            .map_err(CheckError::Selection)?;
-        checked
-            .bind_coverage(Some(covered), &work)
-            .map_err(CheckError::Selection)?;
+        Ok((selected, restrictions))
+    }
+
+    /// The signed path restrictions of one token, kept for its actor.
+    fn restrict<'path, P, PE, A, W: Work>(
+        &self,
+        selected: &Selected<'path, 'd, A>,
+        restrictions: &Restrictions<W>,
+        index: usize,
+        input: &structured_cms::timestamp::ProfileInput<'_, 'd, '_, '_>,
+        provider: &P,
+    ) -> Result<(), structured_cms::timestamp::ProfileFailure<ProfileError<PE, Error>>>
+    where
+        P: for<'scope> SignatureProvider<'scope, Error = PE>,
+        'd: 'path,
+    {
+        let at = self.required().property.span().start;
+        let path = selected
+            .path(index, &input.parent.execution(), at)
+            .map_err(|cause| structured_cms::timestamp::ProfileFailure {
+                source: structured_cms::timestamp::ProfileSource::Envelope,
+                cause: ProfileError::Input(cause),
+            })?;
+        restrictions[index].set(timestamp::Context::profile_rules(input, path, provider)?);
+        Ok(())
+    }
+
+    fn complete_record<'path, A, W: Work>(
+        &self,
+        report: ers::Report<'_, 'd>,
+        selected: &Selected<'path, 'd, A>,
+        restrictions: &Restrictions<W>,
+        covered: OwnedVec<structured_asn1::Span>,
+        operation: &Reader<'d>,
+    ) -> Result<Checked<'a, 'm, 'd, 'path>, Error>
+    where
+        'd: 'path,
+    {
+        let mut checked = self.finish_record(report, selected, restrictions, operation)?;
+        checked.bind_coverage(Some(covered), &operation.execution())?;
         Ok(checked)
     }
     pub(super) fn finish_record<'path, A, W: Work>(

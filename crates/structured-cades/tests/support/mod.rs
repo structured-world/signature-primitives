@@ -36,9 +36,14 @@ pub fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
         result.push(u8::try_from(value.len()).unwrap());
     } else if let Ok(length) = u8::try_from(value.len()) {
         result.extend([0x81, length]);
-    } else {
+    } else if let Ok(length) = u16::try_from(value.len()) {
         result.push(0x82);
-        result.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
+        result.extend(length.to_be_bytes());
+    } else {
+        let length = u32::try_from(value.len()).unwrap().to_be_bytes();
+        assert_eq!(length[0], 0, "fixtures stay below 16 MiB");
+        result.push(0x83);
+        result.extend(&length[1..]);
     }
     result.extend(value);
     result

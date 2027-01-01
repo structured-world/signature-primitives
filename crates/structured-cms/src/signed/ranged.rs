@@ -111,12 +111,70 @@ pub struct Message<'a, S: RangeSource> {
     parser: &'a Parser,
     stamp: Stamp<S::Document, S::Generation>,
     span: Span,
+    envelopes: [Envelope; 3],
     version: Fragment,
     algorithms: Fragment,
     encapsulated: Encapsulation,
     // Certificates, revocations and signers, in one original run.
     rest: Fragment,
     page: NonZeroUsize,
+}
+
+/// Original framing of one container around the message's fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Envelope {
+    /// The tag and length octets.
+    pub header: Span,
+    /// The contents, without the end-of-contents octets of an indefinite form.
+    pub contents: Span,
+    /// Whether the length is indefinite, so two zero octets follow the contents.
+    pub indefinite: bool,
+}
+
+/// A container being read, whose end is not known yet.
+struct Opened {
+    start: u64,
+    contents: u64,
+    indefinite: bool,
+}
+
+impl Opened {
+    fn enter<S: RangeSource>(
+        frames: &mut FrameReader<'_, S>,
+        frame: Frame,
+        field: &'static str,
+    ) -> Result<Self, Error<S::Error>> {
+        let start = frame.start();
+        let indefinite = frame.contents().is_none();
+        frames.enter(frame, field)?;
+        Ok(Self {
+            start,
+            contents: frames.offset(),
+            indefinite,
+        })
+    }
+
+    async fn close<S: RangeSource>(
+        self,
+        frames: &mut FrameReader<'_, S>,
+        field: &'static str,
+    ) -> Result<Envelope, Error<S::Error>> {
+        close(frames, field).await?;
+        // X.690 §8.1.5: the end-of-contents octets are two, and were just read.
+        // https://www.itu.int/rec/T-REC-X.690-202102-I/en
+        let end = frames.offset() - if self.indefinite { 2 } else { 0 };
+        Ok(Envelope {
+            header: Span {
+                start: self.start,
+                length: self.contents - self.start,
+            },
+            contents: Span {
+                start: self.contents,
+                length: end - self.contents,
+            },
+            indefinite: self.indefinite,
+        })
+    }
 }
 
 struct Encapsulation {
@@ -175,13 +233,13 @@ impl<'a, S: RangeSource> Message<'a, S> {
 
         let envelope = frames.expect(sequence, ENVELOPE).await?;
         let start = envelope.start();
-        frames.enter(envelope, ENVELOPE)?;
+        let envelope = Opened::enter(&mut frames, envelope, ENVELOPE)?;
         let kind = frames.expect(Tag::primitive(universal::OID), TYPE).await?;
         let kind = frames.take(kind).await?;
         require_signed_data(&kind, parser, start).map_err(Error::Message)?;
         let wrapper = frames.expect(Tag::context(true, 0), WRAPPER).await?;
         let start = wrapper.start();
-        frames.enter(wrapper, WRAPPER)?;
+        let wrapper = Opened::enter(&mut frames, wrapper, WRAPPER)?;
         let signed = frames
             .next(WRAPPER)
             .await?
@@ -190,7 +248,7 @@ impl<'a, S: RangeSource> Message<'a, S> {
         if signed.tag() != sequence {
             return Err(Error::schema(ErrorCode::UnexpectedTag, SIGNED, start));
         }
-        frames.enter(signed, SIGNED)?;
+        let signed = Opened::enter(&mut frames, signed, SIGNED)?;
 
         let version = frames
             .expect(Tag::primitive(universal::INTEGER), "signedData.version")
@@ -206,13 +264,13 @@ impl<'a, S: RangeSource> Message<'a, S> {
         let encapsulated = required(&mut frames, sequence, ENCAPSULATED).await?;
         let encapsulated = encapsulation(&mut frames, encapsulated).await?;
         let rest = frames.take_rest("signedData.signerInfos").await?;
-        close(&mut frames, SIGNED).await?;
+        let signed = signed.close(&mut frames, SIGNED).await?;
         let span = Span {
             start,
             length: frames.offset() - start,
         };
-        close(&mut frames, WRAPPER).await?;
-        close(&mut frames, ENVELOPE).await?;
+        let wrapper = wrapper.close(&mut frames, WRAPPER).await?;
+        let envelope = envelope.close(&mut frames, ENVELOPE).await?;
         close(&mut frames, ENVELOPE).await?;
         frames
             .window()
@@ -223,6 +281,7 @@ impl<'a, S: RangeSource> Message<'a, S> {
             parser,
             stamp,
             span,
+            envelopes: [envelope, wrapper, signed],
             version,
             algorithms,
             encapsulated,
@@ -306,6 +365,23 @@ impl<'a, S: RangeSource> Message<'a, S> {
             start: 0,
             length: self.stamp.length,
         })
+    }
+
+    /// One original range of [`Self::document`], or `None` outside it.
+    #[must_use]
+    pub fn range(&self, span: Span) -> Option<Original<'a, S>> {
+        let end = span.start.checked_add(span.length)?;
+        (end <= self.stamp.length).then(|| self.original(span))
+    }
+
+    /// The `ContentInfo`, its `[0]` content wrapper and the `SignedData`, from
+    /// the outside in, as the document frames them.
+    ///
+    /// A reduced message, as RFC 4998 Appendix A covers, keeps the octets
+    /// between these headers and changes only the lengths.
+    #[must_use]
+    pub fn envelopes(&self) -> [Envelope; 3] {
+        self.envelopes
     }
 
     fn original(&self, span: Span) -> Original<'a, S> {

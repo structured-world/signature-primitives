@@ -6,6 +6,8 @@ mod asynchronous;
 mod content_fixture;
 #[path = "support/crl.rs"]
 mod crl_fixture;
+#[path = "evidence_records/ranged.rs"]
+mod ranged;
 mod support;
 use p256::ecdsa::SigningKey;
 use sha2::{Digest, Sha256};

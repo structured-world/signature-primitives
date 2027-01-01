@@ -108,6 +108,10 @@ pub enum CarriedChoice<'a> {
     Unreadable(CarriedCause),
 }
 
+fn terminal(cause: &structured_pkix::Error) -> bool {
+    cause.is_resource() || cause.code() == structured_pkix::ErrorCode::ForeignReader
+}
+
 fn read_choice<'a>(
     operation: &Reader<'a>,
     reader: &Reader<'a>,
@@ -130,7 +134,7 @@ fn read_choice<'a>(
         return Ok(CarriedChoice::Other(other));
     };
     let basic = match response.basic_in(operation) {
-        Err(cause) if cause.is_resource() => return Err(CarriedCause::Pkix(cause)),
+        Err(cause) if terminal(&cause) => return Err(CarriedCause::Pkix(cause)),
         result => result,
     };
     Ok(CarriedChoice::Ocsp { response, basic })
@@ -205,10 +209,10 @@ impl<'source, N: Copy, D: Copy, G: Copy> TokenView<'source, N, D, G> {
                 };
                 let value = match read_choice(operation, &reader, &message.revocations()[choice]) {
                     Ok(value) => value,
-                    Err(CarriedCause::Cms(cause)) if !cause.is_resource() => {
+                    Err(CarriedCause::Cms(cause)) if !cause.is_terminal() => {
                         CarriedChoice::Unreadable(CarriedCause::Cms(cause))
                     }
-                    Err(CarriedCause::Pkix(cause)) if !cause.is_resource() => {
+                    Err(CarriedCause::Pkix(cause)) if !terminal(&cause) => {
                         CarriedChoice::Unreadable(CarriedCause::Pkix(cause))
                     }
                     Err(cause) => return Err(error(cause)),

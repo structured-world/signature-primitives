@@ -1014,14 +1014,16 @@ fn judge(
     {
         return Ok(());
     }
-    if let Some(signer) = signer {
-        match signer.revocation {
-            Status::NotFresh { .. } | Status::NoEvidence => {
-                return pending(signer.revocation)
-                    .map_err(|sub| Verdict::on(sub, Basis::Path(index)));
-            }
-            _ => {}
-        }
+    // EN 319 102-1 §5.2.6.4 step 4(e) returns to step 2 before
+    // constraints, validity or revocation issuer checks can mask the cause.
+    // https://www.etsi.org/deliver/etsi_en/319100_319199/31910201/01.04.01_60/en_31910201v010401p.pdf#page=51
+    if let Some(signer) = signer
+        && !matches!(
+            signer.revocation,
+            Status::Revoked { .. } | Status::NotRevoked { .. }
+        )
+    {
+        return pending(signer.revocation).map_err(|sub| Verdict::on(sub, Basis::Path(index)));
     }
     chain_constraints(index, path)?;
     // 5.2.6.4 step 6 and 5.5.4 step 10, at the current time. Both clauses

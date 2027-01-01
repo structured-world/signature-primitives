@@ -37,8 +37,13 @@ struct List<'a> {
     entry: Option<(&'a str, u8)>,
     base: Option<u8>,
     partition: Option<bool>,
+    /// onlySomeReasons of a partition, as BIT STRING content.
+    some_reasons: [u8; 2],
     retains_expired: bool,
 }
+
+const KEY_COMPROMISE: [u8; 2] = [6, 0x40];
+const CA_COMPROMISE: [u8; 2] = [5, 0x20];
 
 impl List<'_> {
     const fn empty() -> Self {
@@ -49,6 +54,7 @@ impl List<'_> {
             entry: None,
             base: None,
             partition: None,
+            some_reasons: KEY_COMPROMISE,
             retains_expired: false,
         }
     }
@@ -70,11 +76,10 @@ impl List<'_> {
             ));
         }
         if let Some(critical) = self.partition {
-            // onlySomeReasons = keyCompromise.
             extensions.extend(ext(
                 oid::ISSUING_DISTRIBUTION_POINT,
                 critical,
-                &tlv(0x30, &tlv(0x83, &[6, 0x40])),
+                &tlv(0x30, &tlv(0x83, &self.some_reasons)),
             ));
         }
         if self.retains_expired {
@@ -754,6 +759,178 @@ fn competing_evidence_preserves_status_time_revocation_dates_and_reason_defaults
     assert!(
         matches!(reasons.statements()[1].finding, Finding::Revoked(revoked) if revoked.reason == Some(Reason::Unspecified))
     );
+}
+
+const CLEAR: List<'_> = List::empty();
+const COMPROMISED: List<'_> = List {
+    entry: Some(("250102000000Z", 1)),
+    ..CLEAR
+};
+const OLDER: &str = "250103120000Z";
+const NEWER: &str = "250105000000Z";
+
+/// The status kind, and the original sources of the disagreeing statements.
+fn joined(outcome: &status::Assessment<'_, '_>) -> (&'static str, Vec<usize>) {
+    let kind = match outcome.status() {
+        Status::Revoked { .. } => "revoked",
+        Status::OnHold { .. } => "on hold",
+        Status::Conflict { .. } => "conflict",
+        Status::Uncertain(_) => "uncertain",
+        Status::NoEvidence => "no evidence",
+        status => panic!("unexpected assessment: {status:?}"),
+    };
+    let sources = outcome
+        .disagreeing()
+        .map(|index| outcome.statements()[index].sources.primary);
+    (kind, sources.collect())
+}
+
+#[test]
+fn disagreeing_lists_stay_listed_whatever_the_status_decides() {
+    // A proven revocation hides a contradiction from the status, and the
+    // comparison rules are not public: the assessment has to name the
+    // contradicting sources itself, without listing evidence that only
+    // updates, repeats or does not concern the deciding statement.
+    let (root_key, leaf_key) = keys();
+    let (root_der, leaf_der) = certificates(&root_key, &leaf_key);
+    let account = memory(1 << 20);
+    let parser = Parser::der(account.clone());
+    let root = Certificate::read(&parser, &root_der, 1).unwrap();
+    let leaf = Certificate::read(&parser, &leaf_der, 500).unwrap();
+    let oracle = Oracle {
+        calls: Cell::new(0),
+    };
+    let context = context(&account, &oracle);
+    let path = checked(&root, &leaf, &context);
+    let utc = LeapTable::new(at(1).seconds() - 1, at(11).seconds(), &[]).unwrap();
+    let narrow = LeapTable::new(at(4).seconds() + 1, at(11).seconds(), &[]).unwrap();
+
+    let values = [
+        CLEAR,
+        List {
+            issued: OLDER,
+            ..CLEAR
+        },
+        COMPROMISED,
+        List {
+            issued: OLDER,
+            ..COMPROMISED
+        },
+        List {
+            issued: OLDER,
+            entry: Some(("250102000000Z", 6)),
+            ..CLEAR
+        },
+        // keyCompromise only, and cACompromise only.
+        List {
+            issued: NEWER,
+            partition: Some(true),
+            ..COMPROMISED
+        },
+        List {
+            issued: NEWER,
+            partition: Some(true),
+            some_reasons: CA_COMPROMISE,
+            ..CLEAR
+        },
+        List {
+            partition: Some(true),
+            some_reasons: CA_COMPROMISE,
+            entry: Some(("250106000000Z", 2)),
+            ..CLEAR
+        },
+        List {
+            number: 2,
+            base: Some(1),
+            ..COMPROMISED
+        },
+    ]
+    .map(|list| list.sign(&root_key));
+    let lists = values
+        .each_ref()
+        .map(|bytes| CertificateList::read(&parser, bytes, 3000).unwrap());
+    let [
+        good,
+        old_good,
+        revoked,
+        old_revoked,
+        old_hold,
+        key_revoked,
+        ca_good,
+        ca_later,
+        delta,
+    ] = lists.each_ref().map(crl);
+
+    let check = |sources: &[_], utc, kind, disagreeing: &[usize]| {
+        let outcome =
+            status::assess(&path, 0, sources, &query(utc), &context, &oracle, &Hash).unwrap();
+        assert_eq!(joined(&outcome), (kind, disagreeing.to_vec()));
+    };
+    check(&[old_good, revoked], &utc, "revoked", &[0]);
+    // A newer list that dropped a permanent revocation.
+    check(&[good, old_revoked], &utc, "conflict", &[1]);
+    // The full lists conflict about every other reason. The status is the
+    // revocation alone, and only the clear list contradicts it.
+    check(&[good, revoked, key_revoked], &utc, "revoked", &[0]);
+    // Disjoint reasons do not contradict each other, while two answers for
+    // the reasons outside the basis still do.
+    check(&[key_revoked, ca_good], &utc, "revoked", &[]);
+    check(&[key_revoked, ca_good, ca_later], &utc, "revoked", &[2]);
+    // A hold that outlives a newer clear answer.
+    check(&[old_hold, good], &utc, "on hold", &[1]);
+    // The base is the delta's input, not a second opinion.
+    check(&[good, delta], &utc, "revoked", &[]);
+    // No statement is the basis, yet the two still contradict each other.
+    check(&[old_good, revoked], &narrow, "uncertain", &[0]);
+    check(&[], &utc, "no evidence", &[]);
+}
+
+#[test]
+fn responses_that_repeat_or_know_nothing_do_not_disagree() {
+    // An omitted reason is unspecified, an unknown answer leaves the question
+    // to other sources (RFC 6960 §2.2) and a forged one states nothing.
+    let (root_key, leaf_key) = keys();
+    let (root_der, leaf_der) = certificates(&root_key, &leaf_key);
+    let account = memory(1 << 20);
+    let parser = Parser::der(account.clone());
+    let root = Certificate::read(&parser, &root_der, 1).unwrap();
+    let leaf = Certificate::read(&parser, &leaf_der, 500).unwrap();
+    let oracle = Oracle {
+        calls: Cell::new(0),
+    };
+    let context = context(&account, &oracle);
+    let path = checked(&root, &leaf, &context);
+    let utc = LeapTable::new(at(1).seconds() - 1, at(11).seconds(), &[]).unwrap();
+    let list_der = COMPROMISED.sign(&root_key);
+    let list = CertificateList::read(&parser, &list_der, 3000).unwrap();
+    let responses = [
+        (tlv(0xa1, &tlv(0x18, b"20250102000000Z")), &root_key),
+        (
+            tlv(
+                0xa1,
+                &[tlv(0x18, b"20250102000000Z"), tlv(0xa0, &tlv(10, &[0]))].concat(),
+            ),
+            &root_key,
+        ),
+        (tlv(0x82, &[]), &root_key),
+        // Signed by a key that no authority vouches for.
+        (tlv(0x80, &[]), &leaf_key),
+    ]
+    .map(|(result, signer)| signed_response(&root_key, "Root", signer, &result, 7, false));
+    let responses = responses.each_ref().map(|bytes| basic(&parser, bytes));
+    let [absent, unspecified, unknown, forged] =
+        responses.each_ref().map(|response| Source::Ocsp {
+            response,
+            nonce: None,
+            intended_signer: None,
+            responders: &[],
+        });
+
+    for sources in [&[absent, unspecified][..], &[unknown, forged, crl(&list)]] {
+        let outcome =
+            status::assess(&path, 0, sources, &query(&utc), &context, &oracle, &Hash).unwrap();
+        assert_eq!(joined(&outcome), ("revoked", vec![]));
+    }
 }
 
 #[test]

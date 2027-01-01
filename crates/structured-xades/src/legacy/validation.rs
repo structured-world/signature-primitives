@@ -261,22 +261,82 @@ pub fn inspect_timestamps<X: Xml, W: Work, V>(
         &timestamp::InputResult<Occurrence<X>, X>,
     ) -> Result<(), V>,
 ) -> timestamp::InspectionResult<ValidationError<X::Error, X::Id>, V> {
-    let layout = prepared.binding().containers();
-    walk(access, prepared, uri, |node, ordinal, role, entry| {
-        let occurrence = entry.as_ref().ok();
-        let property = timestamp::Property {
+    retain_timestamps(access, prepared, uri, |item| {
+        visit(item.property(), &item.reading)
+    })
+}
+
+/// One owned grammar result in its original historical signature.
+pub struct InspectedTimestamp<'bound, X: Xml> {
+    prepared: &'bound Prepared<X>,
+    node: X::Id,
+    ordinal: usize,
+    role: Role,
+    reading: timestamp::InputResult<Occurrence<X>, X>,
+}
+
+impl<'bound, X: Xml> InspectedTimestamp<'bound, X> {
+    /// Inspect or retain tokens even if the enclosing property is malformed.
+    #[must_use]
+    pub fn property(&self) -> timestamp::Property<'_, X::Id, X::Document, X::Generation> {
+        let layout = self.prepared.binding().containers();
+        let occurrence = self.reading.as_ref().ok();
+        timestamp::Property {
             root: Location {
                 snapshot: layout.snapshot(),
                 node: layout.signature(),
             },
+            node: self.node,
+            ordinal: self.ordinal,
+            role: self.role,
+            namespace: self.prepared.profile().namespace(),
+            tokens: occurrence.map(Occurrence::tokens),
+            xml_token: occurrence.is_some_and(|stamp| stamp.encoded().is_empty()),
+        }
+    }
+
+    /// Keep a readable recipe bound to its original signature or take its error.
+    pub fn into_reading(self) -> timestamp::InputResult<BoundOccurrence<'bound, X>, X> {
+        self.reading.map(|item| BoundOccurrence {
+            prepared: self.prepared,
+            ordinal: self.ordinal,
+            item,
+        })
+    }
+}
+
+/// A single readable timestamp, never a claim about the full inventory.
+pub struct BoundOccurrence<'bound, X: Xml> {
+    prepared: &'bound Prepared<X>,
+    ordinal: usize,
+    item: Occurrence<X>,
+}
+
+impl<X: Xml> BoundOccurrence<'_, X> {
+    /// Original recipe and token identities.
+    #[must_use]
+    pub fn occurrence(&self) -> &Occurrence<X> {
+        &self.item
+    }
+}
+
+/// Like [`inspect_timestamps`], transferring each result to the visitor.
+/// A local failure occupies its ordinal and leaves the original XML intact.
+pub fn retain_timestamps<'bound, X: Xml, W: Work, V>(
+    access: &Access<'_, X, W>,
+    prepared: &'bound Prepared<X>,
+    uri: old::HashDataUri,
+    mut visit: impl FnMut(InspectedTimestamp<'bound, X>) -> Result<(), V>,
+) -> timestamp::InspectionResult<ValidationError<X::Error, X::Id>, V> {
+    walk(access, prepared, uri, |node, ordinal, role, reading| {
+        visit(InspectedTimestamp {
+            prepared,
             node,
             ordinal,
             role,
-            namespace: prepared.profile().namespace(),
-            tokens: occurrence.map(Occurrence::tokens),
-            xml_token: occurrence.is_some_and(|stamp| stamp.encoded().is_empty()),
-        };
-        visit(property, &entry).map_err(timestamp::InspectionError::Visitor)
+            reading,
+        })
+        .map_err(timestamp::InspectionError::Visitor)
     })
 }
 
@@ -523,25 +583,83 @@ impl<X: old::HashDataXml + BinaryXml> Inventory<'_, X> {
                 .ok_or(CheckError::Input(InputError::Foreign {
                     node: source.location().node,
                 }))?;
-        let bound = prepared.binding();
-        let layout = bound.containers();
-        let execution = operation.execution();
-        checker.check_site_from(
-            (
-                layout.snapshot(),
-                layout.syntax(),
-                item.group(layout.signature()),
-            ),
+        check_occurrence(
+            (prepared, item),
+            checker,
             entry,
-            (operation, &execution),
+            operation,
             recognizes,
             visitor,
-            |work| {
-                let access = Access::new(checker.xml, layout.snapshot(), work);
-                prepare_input(&access, prepared, item)
-            },
         )
     }
+}
+
+impl<X: old::HashDataXml + BinaryXml> BoundOccurrence<'_, X> {
+    /// Check a token at this original position after TSA discovery. As in
+    /// [`Inventory::check_actor_from`], only a positive check yields an actor.
+    #[expect(
+        clippy::result_large_err,
+        reason = "preserve original processing and source-map failures"
+    )]
+    pub fn check_actor_from<'document, 'certificate, P, R, PE, RE>(
+        &self,
+        checker: &timestamp::Check<'_, 'document, 'certificate, '_, X, P>,
+        entry: TokenEntry<'_, '_, X::Id, X::Document, X::Generation>,
+        operation: &Reader<'_>,
+        recognizes: impl FnMut(&TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
+        visitor: impl for<'checked> FnOnce(&CheckedTimestamp<'checked>) -> R,
+    ) -> CheckResult<'certificate, 'document, R, X, PE, RE>
+    where
+        P: for<'scope> SignatureProvider<'scope, Error = PE>,
+    {
+        if entry.source().stamp_index() != self.ordinal {
+            return Err(CheckError::Input(InputError::Foreign {
+                node: entry.source().location().node,
+            }));
+        }
+        check_occurrence(
+            (self.prepared, &self.item),
+            checker,
+            entry,
+            operation,
+            recognizes,
+            visitor,
+        )
+    }
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "retain the original check error without allocation"
+)]
+fn check_occurrence<'document, 'certificate, X: old::HashDataXml + BinaryXml, P, R, PE, RE>(
+    (prepared, item): (&Prepared<X>, &Occurrence<X>),
+    checker: &timestamp::Check<'_, 'document, 'certificate, '_, X, P>,
+    entry: TokenEntry<'_, '_, X::Id, X::Document, X::Generation>,
+    operation: &Reader<'_>,
+    recognizes: impl FnMut(&TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
+    visitor: impl for<'checked> FnOnce(&CheckedTimestamp<'checked>) -> R,
+) -> CheckResult<'certificate, 'document, R, X, PE, RE>
+where
+    P: for<'scope> SignatureProvider<'scope, Error = PE>,
+{
+    let layout = prepared.binding().containers();
+    let execution = operation.execution();
+    checker.check_site_from(
+        (
+            layout.snapshot(),
+            layout.syntax(),
+            item.group(layout.signature()),
+        ),
+        entry,
+        (operation, &execution),
+        recognizes,
+        visitor,
+        |work| {
+            let access = Access::new(checker.xml, layout.snapshot(), work);
+            prepare_input(&access, prepared, item)
+        },
+    )
 }
 
 fn prepare_input<'xml, X: old::HashDataXml, W: Work>(
@@ -579,27 +697,49 @@ impl<X: old::HashDataXml> Inventory<'_, X> {
             signature: self.root().node,
             index,
         })?;
-        if occurrence.role() != Role::Archive {
-            return Err(RequirementError::Role {
-                property: occurrence.node(),
-            });
-        }
-        let covered = prepare_input(access, self.prepared, occurrence)?;
-        let work = access.execution();
-        match (&covered, occurrence) {
-            (Covered::HashData(input), Occurrence::HashData(stamp)) => input.coverage(stamp, work),
-            (Covered::Include(input), Occurrence::Include(stamp)) => input.coverage(stamp, work),
-            (Covered::PreEn(input), Occurrence::PreEn(_)) => input.element_coverage(work),
-            _ => {
-                return Err(InputError::Foreign {
-                    node: occurrence.node(),
-                }
-                .into());
-            }
-        }
-        .map_err(RequirementError::Coverage)
+        archive_coverage(access, self.prepared, occurrence)
     }
+}
 
+impl<X: old::HashDataXml> BoundOccurrence<'_, X> {
+    /// Resolve this archive's protected subtrees on the unmodified signature.
+    /// Coverage alone does not establish a successful token check.
+    pub fn archive_coverage<W: Work>(
+        &self,
+        access: &Access<'_, X, W>,
+    ) -> Result<timestamp::CoverageFor<X, W>, timestamp::RequirementError<X::Error, X::Id>> {
+        archive_coverage(access, self.prepared, &self.item)
+    }
+}
+
+fn archive_coverage<X: old::HashDataXml, W: Work>(
+    access: &Access<'_, X, W>,
+    prepared: &Prepared<X>,
+    occurrence: &Occurrence<X>,
+) -> Result<timestamp::CoverageFor<X, W>, timestamp::RequirementError<X::Error, X::Id>> {
+    use crate::timestamp::RequirementError;
+    if occurrence.role() != Role::Archive {
+        return Err(RequirementError::Role {
+            property: occurrence.node(),
+        });
+    }
+    let covered = prepare_input(access, prepared, occurrence)?;
+    let work = access.execution();
+    match (&covered, occurrence) {
+        (Covered::HashData(input), Occurrence::HashData(stamp)) => input.coverage(stamp, work),
+        (Covered::Include(input), Occurrence::Include(stamp)) => input.coverage(stamp, work),
+        (Covered::PreEn(input), Occurrence::PreEn(_)) => input.element_coverage(work),
+        _ => {
+            return Err(InputError::Foreign {
+                node: occurrence.node(),
+            }
+            .into());
+        }
+    }
+    .map_err(RequirementError::Coverage)
+}
+
+impl<X: old::HashDataXml> Inventory<'_, X> {
     /// Complete checked-child and root timestamp obligations. For an archive,
     /// the original selected input determines which child parts it protects.
     pub fn requirements_with_counters<W: Work>(

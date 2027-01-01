@@ -253,7 +253,7 @@ fn original_timestamp_and_values_share_the_historical_material_pipeline() {
     // Changing the imprint does not create a TSA actor or erase the obligation.
     for profile in [Profile::V111, Profile::V122, Profile::PreEn] {
         for matches in [true, false] {
-            check_original_timestamp_and_values(profile, matches);
+            check_historical_actor(profile, matches, false);
         }
     }
 }
@@ -391,6 +391,9 @@ fn retained_historical_token_keeps_origin_budget_and_excludes_xml_slots() {
     assert_eq!(sources[0].token_index(), 1);
     let current = Parser::der(funded());
     let query = current.read(&[], 0).unwrap();
+    assert!(matches!(sources[0].read_in(&query),
+        Err(TokenPipelineError::Reader { location, cause }) if location.node == encoded
+            && cause.code() == structured_asn1::ErrorCode::LimitExceeded(structured_asn1::Limit::Work)));
     let refused = sources[0].with_entry_in::<(), ()>(&query, |_| panic!("unfunded source"));
     let Err(TokenPipelineError::Reader { location, cause }) = refused else {
         panic!("source work must be checked before opening the reader");
@@ -449,16 +452,24 @@ fn historical_timestamp_material_preserves_adjacent_archive() {
     .unwrap();
 }
 
-fn check_original_timestamp_and_values(profile: Profile, matches: bool) {
-    use structured_xades::{material, timestamp};
+#[test]
+fn malformed_recipe_does_not_hide_an_independent_timestamp() {
+    // Both historical recipes must still check the actual imprint after
+    // certificate discovery, without accepting a token from the broken slot.
+    for profile in [Profile::V111, Profile::V122] {
+        for matches in [true, false] {
+            check_historical_actor(profile, matches, true);
+        }
+    }
+}
+
+fn signature_recipe(xml: &mut Tree, profile: Profile, stamp: usize) -> Vec<u8> {
     let namespace = profile.namespace();
-    let mut xml = profile_tree(profile);
-    let stamp = append(&mut xml, 7, namespace, "SignatureTimeStamp");
-    let protected = match profile {
+    match profile {
         Profile::V111 => {
-            let input = append(&mut xml, stamp, namespace, "HashDataInfo");
-            let transforms = append(&mut xml, input, namespace, "Transforms");
-            let transform = append(&mut xml, transforms, DS, "Transform");
+            let input = append(xml, stamp, namespace, "HashDataInfo");
+            let transforms = append(xml, input, namespace, "Transforms");
+            let transform = append(xml, transforms, DS, "Transform");
             xml.digest_algorithms
                 .push((transform, "http://www.w3.org/2001/10/xml-exc-c14n#"));
             xml.hash_data_uri = Some(("uri", "#value"));
@@ -467,14 +478,26 @@ fn check_original_timestamp_and_values(profile: Profile, matches: bool) {
         }
         Profile::V122 => {
             xml.validation_uri = Some("#value");
-            include(&mut xml, stamp, 12, Boolean::Absent);
+            include(xml, stamp, 12, Boolean::Absent);
             vec![b'E', 12]
         }
         Profile::PreEn => {
-            let method = append(&mut xml, stamp, DS, "CanonicalizationMethod");
+            let method = append(xml, stamp, DS, "CanonicalizationMethod");
             vec![b'E', 12, b'M', u8::try_from(method).unwrap()]
         }
-    };
+    }
+}
+
+fn check_historical_actor(profile: Profile, matches: bool, broken: bool) {
+    use structured_xades::{material, timestamp};
+    let namespace = profile.namespace();
+    let mut xml = profile_tree(profile);
+    let neighbour = broken.then(|| {
+        let bad = append(&mut xml, 7, namespace, "SignatureTimeStamp");
+        append(&mut xml, bad, namespace, "EncapsulatedTimeStamp")
+    });
+    let stamp = append(&mut xml, 7, namespace, "SignatureTimeStamp");
+    let protected = signature_recipe(&mut xml, profile, stamp);
     let (provider, encoded, certificate) = timestamp_oracle::fixture(if matches {
         &protected
     } else {
@@ -483,6 +506,9 @@ fn check_original_timestamp_and_values(profile: Profile, matches: bool) {
     let token = append(&mut xml, stamp, namespace, "EncapsulatedTimeStamp");
     let values = append(&mut xml, 7, namespace, "CertificateValues");
     let value = append(&mut xml, values, namespace, "EncapsulatedX509Certificate");
+    if let Some(other) = neighbour {
+        xml.binary_routes.push((other, encoded.clone()));
+    }
     xml.binary_routes.push((token, encoded));
     xml.binary_routes.push((value, certificate.clone()));
     let work = funded();
@@ -507,6 +533,10 @@ fn check_original_timestamp_and_values(profile: Profile, matches: bool) {
     };
     let access = Access::new(&xml, xml.snapshot(), &work);
     let prepared = legacy::prepare(&access, &legacy::locate(&access, 0, profile).unwrap()).unwrap();
+    if broken {
+        check_deferred_actor(&checker, &prepared, &operation, stamp, matches);
+        return;
+    }
     let inventory = legacy::inventory(&access, &prepared, old::HashDataUri::Standard).unwrap();
     assert_eq!(inventory.entries().len(), 1);
     assert_eq!(inventory.entries()[0].tokens(), &[token]);
@@ -548,6 +578,80 @@ fn check_original_timestamp_and_values(profile: Profile, matches: bool) {
         Ok::<_, ()>(())
     })
     .unwrap();
+    assert_eq!(work.used(), held);
+}
+
+fn check_deferred_actor(
+    checker: &timestamp::Check<'_, '_, '_, '_, Tree, timestamp_oracle::Oracle>,
+    prepared: &legacy::Prepared<Tree>,
+    operation: &structured_asn1::Reader<'_>,
+    stamp: usize,
+    matches: bool,
+) {
+    let xml = checker.xml;
+    let work = operation.memory();
+    let access = Access::new(xml, xml.snapshot(), work);
+    assert!(legacy::inventory(&access, prepared, old::HashDataUri::Standard).is_err());
+    let held = work.used();
+    let mut sources = Vec::new();
+    let mut readings = Vec::new();
+    legacy::retain_timestamps(&access, prepared, old::HashDataUri::Standard, |item| {
+        let property = item.property();
+        assert_eq!(property.ordinal(), readings.len());
+        property.retain_tokens(
+            xml,
+            operation,
+            timestamp::TokenProfile::Cms,
+            |_| false,
+            |_, _, retained| {
+                let timestamp::RetainedToken::Encoded(source) = retained else {
+                    panic!("encoded")
+                };
+                sources.push(source);
+                Ok::<_, ()>(())
+            },
+        )?;
+        readings.push(item.into_reading());
+        Ok::<_, timestamp::TokenPipelineError<Cause, (), usize, u8, u8>>(())
+    })
+    .unwrap();
+    assert_eq!(readings.len(), 2);
+    assert!(readings[0].is_err());
+    let good = readings[1].as_ref().unwrap();
+    assert_eq!(good.occurrence().node(), stamp);
+    assert!(
+        matches!(good.archive_coverage(&access), Err(timestamp::RequirementError::Role { property }) if property == stamp)
+    );
+    let foreign = sources[0].read_in(operation).unwrap();
+    assert!(matches!(
+        good.check_actor_from(
+            checker,
+            foreign.entry(),
+            operation,
+            |_, _| Ok::<_, ()>(false),
+            |_| panic!("foreign token")
+        ),
+        Err(timestamp::CheckError::Input(InputError::Foreign { .. }))
+    ));
+    let parsed = sources[1].read_in(operation).unwrap();
+    let before = work.work_used();
+    assert!(core::ptr::eq(
+        parsed.entry().reading(),
+        parsed.entry().reading()
+    ));
+    assert_eq!(work.work_used(), before);
+    let ((), actor) = good
+        .check_actor_from(
+            checker,
+            parsed.entry(),
+            operation,
+            |_, _| Ok::<_, ()>(false),
+            |_| (),
+        )
+        .unwrap();
+    assert_eq!(actor.is_some(), matches);
+    drop((actor, parsed, foreign));
+    drop((readings, sources));
     assert_eq!(work.used(), held);
 }
 
@@ -1168,6 +1272,36 @@ fn v111_archive_covers_only_subtrees_preserved_by_the_original_transforms() {
         assert_eq!(coverage.selects(value, &access).unwrap(), covered);
         assert!(coverage.selects(status, &access).unwrap());
     }
+
+    // Break only the earlier recipe. Its element still contributes to the
+    // archive, and a changed snapshot cannot reuse the retained coverage input.
+    xml.nodes[link] = element(Some(signature), ns, "Unexpected");
+    let work = funded();
+    let access = Access::new(&xml, xml.snapshot(), &work);
+    let prepared = legacy::prepare(&access, &legacy::locate(&access, 0, profile).unwrap()).unwrap();
+    let mut retained = Vec::new();
+    legacy::retain_timestamps(&access, &prepared, old::HashDataUri::Standard, |item| {
+        retained.push(item.into_reading());
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert!(retained[0].is_err());
+    let archive = retained[1].as_ref().unwrap();
+    assert!(
+        archive
+            .archive_coverage(&access)
+            .unwrap()
+            .selects(signature, &access)
+            .unwrap()
+    );
+    xml.generation.set(xml.generation.get() + 1);
+    let changed = Access::new(&xml, xml.snapshot(), &work);
+    assert!(matches!(
+        archive.archive_coverage(&changed),
+        Err(timestamp::RequirementError::Input(InputError::Access(
+            AccessError::Changed { .. }
+        )))
+    ));
 }
 
 #[test]
@@ -1234,6 +1368,23 @@ fn archive_orders_v122_inputs_and_requires_true_on_reference_includes() {
     let work = funded();
     let access = Access::new(&xml, xml.snapshot(), &work);
     let prepared = legacy::prepare(&access, &layout(&access)).unwrap();
+    // The broken signature timestamp is still part of the archive input.
+    assert!(legacy::inventory(&access, &prepared, old::HashDataUri::Standard).is_err());
+    let mut retained = Vec::new();
+    legacy::retain_timestamps(&access, &prepared, old::HashDataUri::Standard, |item| {
+        retained.push(item.into_reading());
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert!(retained[0].is_err());
+    let coverage = retained[2]
+        .as_ref()
+        .unwrap()
+        .archive_coverage(&access)
+        .unwrap();
+    assert!(coverage.selects(signature, &access).unwrap());
+    assert!(coverage.selects(prior, &access).unwrap());
+    drop((coverage, retained));
     let stamp = old::read(&access, &prepared, archive).unwrap();
     assert_eq!(stamp.token(), old::Token::Xml(token));
     let mut source = old::input(&access, &prepared, &stamp).unwrap();

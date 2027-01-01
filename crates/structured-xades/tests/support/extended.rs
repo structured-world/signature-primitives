@@ -149,6 +149,59 @@ fn inspected_entry_propagates_query_and_visitor_refusals() {
 }
 
 #[test]
+fn deferred_properties_keep_their_original_token_readings() {
+    // A duplicate in the first property must not force another parse of the
+    // archive beside it when the TSA is selected after the walk.
+    let (mut xml, _, second) = token_pipeline_tree();
+    add(&mut xml, 8, XADES, "EncapsulatedTimeStamp");
+    xml.binary = inspection_token();
+    let work = funded();
+    let parser = Parser::der(work.clone());
+    let operation = parser.read(&[], 0).unwrap();
+    let access = Access::new(&xml, xml.snapshot(), &work);
+    let bound = binding::bind(&access, &container::locate(&access, 0).unwrap()).unwrap();
+    let held = work.used();
+    let mut items = Vec::new();
+    extended::retain_timestamps(&access, &bound, ReferenceSyntax::V2, |item| {
+        items.push(item);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(items.len(), 2);
+    let later = items.pop().unwrap();
+    assert!(items.pop().unwrap().into_reading().is_err());
+    let property = later.property();
+    assert_eq!(property.ordinal(), 1);
+    let mut sources = Vec::new();
+    property
+        .retain_tokens(
+            &xml,
+            &operation,
+            timestamp::TokenProfile::Etsi,
+            |_| false,
+            |_, _, token| {
+                let timestamp::RetainedToken::Encoded(source) = token else {
+                    panic!("encoded")
+                };
+                sources.push(source);
+                Ok::<_, ()>(())
+            },
+        )
+        .unwrap();
+    let stamp = later.into_reading().unwrap();
+    assert_eq!(stamp.tokens(), &[second]);
+    let parsed = sources[0].read_in(&operation).unwrap();
+    assert_eq!(parsed.entry().source().property(), stamp.node());
+    assert_eq!(
+        parsed.entry().source().bytes().as_ptr(),
+        sources[0].bytes().as_ptr()
+    );
+    drop(parsed);
+    drop((sources, stamp));
+    assert_eq!(work.used(), held);
+}
+
+#[test]
 fn inspection_preserves_failed_property_and_token_ordinals() {
     // Duplicate singleton tokens invalidate the property, even when one
     // parses. A later archive must keep its position and its own bytes.

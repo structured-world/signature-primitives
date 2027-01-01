@@ -104,6 +104,29 @@ impl<N: Copy, D: Copy, G: Copy> TokenSource<N, D, G> {
 /// exposes the [`TokenSource`] and its encoding verdict.
 pub struct RetainedSource<N, D, G>(TokenSource<N, D, G>);
 
+/// One parsed CMS token borrowing its immutable source and query context.
+/// Keep this value while collecting certificates and checking the token.
+pub struct RetainedReading<'source, N, D, G> {
+    source: &'source TokenSource<N, D, G>,
+    reading: TokenReading<'source>,
+}
+
+type ReadingResult<'source, N, D, G, V = core::convert::Infallible> = Result<
+    RetainedReading<'source, N, D, G>,
+    TokenPipelineError<core::convert::Infallible, V, N, D, G>,
+>;
+
+impl<'source, N, D, G> RetainedReading<'source, N, D, G> {
+    /// Borrow the same source and reading without parsing or allocating.
+    #[must_use]
+    pub fn entry(&self) -> TokenEntry<'_, 'source, N, D, G> {
+        TokenEntry {
+            source: self.source,
+            reading: &self.reading,
+        }
+    }
+}
+
 impl<N: Copy, D: Copy, G: Copy> RetainedSource<N, D, G> {
     /// Original decoded bytes, including those of an unreadable token.
     #[must_use]
@@ -129,6 +152,25 @@ impl<N: Copy, D: Copy, G: Copy> RetainedSource<N, D, G> {
         self.0.token_index()
     }
 
+    /// Parse once under the original limits and this operation. Only a
+    /// non-terminal CMS syntax error is local to this token.
+    pub fn read_in<'source>(
+        &'source self,
+        operation: &Reader<'source>,
+    ) -> ReadingResult<'source, N, D, G> {
+        self.read(operation)
+    }
+
+    fn read<'source, V>(
+        &'source self,
+        operation: &Reader<'source>,
+    ) -> ReadingResult<'source, N, D, G, V> {
+        Ok(RetainedReading {
+            source: &self.0,
+            reading: self.0.read_token(operation)?,
+        })
+    }
+
     /// Read one retained source under its original limits and this operation.
     /// The entry is scoped to the call. Material inspected through the entry
     /// can borrow the retained source for the full query lifetime.
@@ -141,12 +183,7 @@ impl<N: Copy, D: Copy, G: Copy> RetainedSource<N, D, G> {
         operation: &Reader<'source>,
         visit: impl FnOnce(TokenEntry<'_, 'source, N, D, G>) -> Result<R, VE>,
     ) -> Result<R, TokenPipelineError<core::convert::Infallible, VE, N, D, G>> {
-        let reading = self.0.read_token(operation)?;
-        visit(TokenEntry {
-            source: &self.0,
-            reading: &reading,
-        })
-        .map_err(TokenPipelineError::Visitor)
+        visit(self.read(operation)?.entry()).map_err(TokenPipelineError::Visitor)
     }
 }
 

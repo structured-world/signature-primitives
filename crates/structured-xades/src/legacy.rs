@@ -18,8 +18,8 @@ pub use signer::{
     SigningReferences, check_path, check_signer,
 };
 pub use validation::{
-    CheckResult, Inventory, Occurrence, ValidationError, ValidationResult, inspect_timestamps,
-    inventory, inventory_with_counters,
+    BoundOccurrence, CheckResult, InspectedTimestamp, Inventory, Occurrence, ValidationError,
+    ValidationResult, inspect_timestamps, inventory, inventory_with_counters, retain_timestamps,
 };
 pub use validation::{CredentialError, CredentialResult, check_credentials};
 

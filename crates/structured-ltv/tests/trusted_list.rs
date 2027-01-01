@@ -194,6 +194,7 @@ const AS_IN_CERT: &str = "http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/QCQ
 fn publication<'a>(entries: &'a [Entry<'a>]) -> List<'a> {
     List {
         country: "EL",
+        territories: &["EL"],
         entries,
     }
 }
@@ -255,11 +256,61 @@ fn country_mapping() {
     ] {
         let list = List {
             country: territory,
+            territories: &["EL", "UK"],
             entries: &entries,
         };
         let result = determine(&list, &Facts { country, ..FACTS }, LOOKUP, &memory()).unwrap();
         assert_eq!(result.failure, expected);
     }
+}
+
+// PRO-4.3.4-01 stops for a territory outside the caller's set. Membership is
+// data: the crate must neither admit nor refuse a state on its own, and a
+// refused publication must not yield matches from its entries.
+#[test]
+fn caller_selects_the_territories() {
+    let entries = [ENTRY];
+    let refused = Some(Failure::Country);
+    for (country, territories, expected) in [
+        ("XX", &["DE", "XX"][..], None),
+        ("DE", &["XX"], refused),
+        ("DE", &[], refused),
+        // GB and GR are written UK and EL in the lists, in either input.
+        ("UK", &["GB"], None),
+        ("GB", &["UK"], None),
+        ("EL", &["GR"], None),
+        ("GR", &["EL"], None),
+        // The publication carries two capital letters; nothing is repaired.
+        ("xx", &["XX"], refused),
+        ("XXX", &["XXX"], refused),
+        ("", &[""], refused),
+        ("1X", &["1X"], refused),
+    ] {
+        let list = List {
+            country,
+            territories,
+            entries: &entries,
+        };
+        let work = memory();
+        let found = services(&list, CERT, CA_QC, BEST, &work).unwrap();
+        assert_eq!(found.failure, expected, "{country} in {territories:?}");
+        assert_eq!(found.matches.len(), usize::from(expected.is_none()));
+    }
+
+    // Each examined territory is paid for before it is compared.
+    let list = List {
+        country: "DE",
+        territories: &["AT", "BE", "BG"],
+        entries: &entries,
+    };
+    let work = memory();
+    services(&list, CERT, CA_QC, BEST, &work).unwrap();
+    let cost = work.work_used();
+    assert!(services(&list, CERT, CA_QC, BEST, &budget(1 << 20, cost)).is_ok());
+    assert!(matches!(
+        services(&list, CERT, CA_QC, BEST, &budget(1 << 20, cost - 1)),
+        Err(MemoryError::WorkExceeded)
+    ));
 }
 
 // A path at issuance cannot authorize a different anchor at the requested time.

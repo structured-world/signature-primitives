@@ -76,6 +76,13 @@ impl<'d> Entry<'d> {
             })
         }
     }
+    /// Original source of a proof that is one timestamp.
+    pub(crate) fn source(&self) -> Option<Value<'d>> {
+        match &self.body {
+            Body::Poe(poe) => poe.timestamp_source(),
+            Body::Record(_) => None,
+        }
+    }
     pub(crate) fn record(&self) -> Option<&EvidenceRecord<'d>> {
         match &self.body {
             Body::Record(record) => Some(record),

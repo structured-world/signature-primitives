@@ -87,7 +87,7 @@ pub struct Required<'document> {
 }
 
 pub(crate) fn roots<'d, W: Work>(
-    message: &structured_cms::SignedData<'d>,
+    message: &structured_cms::signed::Metadata<'d>,
     parent: &Reader<'d>,
     work: &W,
 ) -> crate::Result<OwnedVec<Required<'d>, W>> {

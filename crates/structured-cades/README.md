@@ -61,7 +61,15 @@ information keeps its original failure and independently retained source map.
 An attribute OID or a successful subset cannot promote the requested level.
 
 Use the existing CMS `verify::DocumentBatch` for the actual carried or explicit
-detached payload. `basic::bind` binds its original result and effective key to
+detached payload, and give it the algorithms that `Preparation::content_digests`
+names. Its one pass returns the signer checks and the `ContentDigests` that the
+content timestamp, `ATSv3` and `PoE` checks take. These checks are synchronous
+and never read the content again, so they work the same when the message was read
+with `signed::ranged::Message` (open its document with `Document::from_metadata`).
+Digests of another message or provider are a call error. An algorithm that was not
+requested is a missing digest, not a mismatch.
+
+`basic::bind` binds the original result and effective key to
 the selected certificate, signed ESS identifiers and actual checked path.
 `counters::bind` checks each child over its direct parent's original signature
 octets. Unreadable or failed children prevent a complete counter-path receipt;
@@ -142,6 +150,12 @@ Both RFC 5126 unsigned-field interpretations stream together through one
 payload pass, without buffering the document or resolving another provider.
 `Context::check_historical` uses the existing complete CMS/ESS/TSA/key/path/time
 check. A matching old archive is not modern `ATSv3` conformance or a trust verdict.
+`RangedHistoricalInput::project` with `Context::check_historical_ranged` does the
+same over a ranged message, and `check_historical_async` takes a suspending
+detached source. These forms cover the content with other octets around it, so they
+read it again: an attached source must still have its first stamp, and detached
+content must be reread through `ContentDigests::reread`, which refuses other octets.
+`OriginalSnapshot` compares two encodings and needs both in memory.
 `HistoricalChecked::requirements` derives its actual preceding TSA/counter
 obligations, including archives owned by a counter or parallel root. Its scope
 uses that actual owner and its descendant counters; wholly covered counters
@@ -192,11 +206,14 @@ first signer and adapts containing lengths, preserving all other coding.
 `CmsSnapshot::capture` and the snapshot variants bind a genuine earlier parsed
 container before replaying its original BER framing. Changed signed fields,
 material, parallel signers or retained attributes refuse before hashing.
+`check_internal_ranged` and `check_external_ranged` stream the same reduced object
+from a ranged message, and `check_external_async` takes a suspending detached source.
+Snapshots need both encodings in memory.
 Externally supplied records over a CMS object without embedded ER attributes
 use the common CMS `EvidenceRecord` verifier with the complete original object.
 
 `check_poe` handles both a timestamp and an entire ERS record. Its eight hash
-components share one streaming payload pass across requested algorithms; Hc,
+components take Hm from the completed `ContentDigests` for each algorithm; Hc,
 Hr and Hu retain whole as-stored values and duplicate hashes. Hv and Ht use
 schema-selected DER projection. `poeDate` provides exact ordering metadata,
 including subnanosecond digits, and is never the authenticated proof time.

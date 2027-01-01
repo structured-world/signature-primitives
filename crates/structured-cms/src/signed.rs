@@ -32,7 +32,7 @@ pub enum CertificateChoice<'a> {
 }
 
 impl<'a> CertificateChoice<'a> {
-    pub(crate) fn bytes(self, message: &SignedData<'a>) -> &'a [u8] {
+    pub(crate) fn bytes(self, message: &Metadata<'a>) -> &'a [u8] {
         match self {
             Self::X509(ordinal) => message.certificates()[ordinal].as_bytes(),
             Self::Extended(element)

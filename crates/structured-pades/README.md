@@ -58,7 +58,9 @@ transport. `interop-tests` uses qpdf and OpenSSL as independent test oracles.
    ordered `ByteRange`, object identity and whole-revision coverage.
 2. Read its original CMS container and prepare the CAdES and PAdES requirements.
    Verify mathematics with the selected common provider, bind the actual signer
-   certificate and checked path, and form `basic::Basic`.
+   certificate and checked path, and form `basic::Basic`. `Preparation::verify`
+   also returns the digests of the signed ranges that you request; pass them to the
+   CAdES content timestamp check instead of reading the ranges again.
 3. Inspect every signature, document and VRI timestamp occurrence, including bad
    or unreadable slots. Check exact original inputs and actual TSA identities.
    The baseline timestamp/material composition preserves all participant and

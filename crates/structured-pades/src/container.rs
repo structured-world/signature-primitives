@@ -102,6 +102,20 @@ impl<'a, 's, D: Copy + Eq, G: Copy + Eq> Container<'a, 's, D, G> {
         }
         Ok(())
     }
+    /// [`Self::require`] for the document of a common preparation. `Contents`
+    /// is always decoded whole, so a document prepared without its octets was
+    /// not read from this container.
+    pub(crate) fn require_document(
+        &self,
+        document: &structured_cades::source::Document<'_, '_>,
+        parent: &Reader<'_>,
+    ) -> crate::Result<()> {
+        let message = document.resident().ok_or(Error {
+            kind: ErrorKind::Foreign,
+            location: self.signature.contents(),
+        })?;
+        self.require(message, parent)
+    }
     /// The exact original dictionary whose Contents this owner decoded.
     #[must_use]
     pub fn signature(&self) -> Signature<'a, 's, D, G> {

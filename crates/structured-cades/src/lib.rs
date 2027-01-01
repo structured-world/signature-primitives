@@ -51,6 +51,12 @@ pub enum Error {
         /// Original operation field.
         field: &'static str,
     },
+    /// The operation needs the whole original message in memory, and this
+    /// document was read from a source that kept its content.
+    ContentNotResident {
+        /// The position that selected the operation.
+        at: u64,
+    },
     /// A receipt or selected model belongs to another original source.
     Foreign {
         /// Actual selecting position, never a fabricated decode offset.
@@ -80,7 +86,7 @@ impl Error {
             Self::Pkix(error) => {
                 error.is_resource() || error.code() == structured_pkix::ErrorCode::ForeignReader
             }
-            Self::Resource { .. } | Self::Foreign { .. } => true,
+            Self::Resource { .. } | Self::Foreign { .. } | Self::ContentNotResident { .. } => true,
             Self::Syntax { .. } => false,
         }
     }
@@ -91,11 +97,15 @@ impl Error {
             Self::Cms(error) => error.offset(),
             Self::Encoding { cause, .. } => cause.offset(),
             Self::Pkix(error) => error.offset(),
-            Self::Resource { at, .. } | Self::Foreign { at } | Self::Syntax { at, .. } => *at,
+            Self::Resource { at, .. }
+            | Self::Foreign { at }
+            | Self::ContentNotResident { at }
+            | Self::Syntax { at, .. } => *at,
         }
     }
     /// Original protocol field, when this failure originates in document
-    /// processing. A foreign receipt is caller misuse and has no invented field.
+    /// processing. A foreign receipt or an operation that needs resident content
+    /// is caller misuse and has no invented field.
     #[must_use]
     pub fn field(&self) -> Option<&'static str> {
         match self {
@@ -104,7 +114,7 @@ impl Error {
             Self::Encoding { field, .. }
             | Self::Syntax { field, .. }
             | Self::Resource { field, .. } => Some(*field),
-            Self::Foreign { .. } => None,
+            Self::Foreign { .. } | Self::ContentNotResident { .. } => None,
         }
     }
 }

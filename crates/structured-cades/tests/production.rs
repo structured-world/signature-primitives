@@ -236,9 +236,10 @@ fn produce(keys: &Keys, attached: bool) -> Vec<u8> {
         } else {
             ContentMode::Detached
         };
-        let batch = DocumentBatch::prepare(&oracle, &message, plans, mode, &parent).unwrap();
-        let checks = if attached {
-            batch.run_carried().unwrap()
+        let batch =
+            DocumentBatch::prepare(&oracle, message.metadata(), plans, &[], mode, &parent).unwrap();
+        let (checks, _) = if attached {
+            batch.run_carried(&message).unwrap()
         } else {
             batch.run_detached(&mut [DATA]).unwrap()
         };
@@ -448,14 +449,14 @@ fn check_renewals(bytes: &[u8], parser: &Parser, oracle: &Oracle, initial: &[u8]
         let token = Token::read_from(&mut reader).unwrap();
         let index = archive::HashIndex::of_token(&token, &reader).unwrap();
         let Resolution::Supported(coverage) =
-            archive::check_index(&index, &message, selected, oracle, &parent).unwrap()
+            archive::check_index(&index, message.metadata(), selected, oracle, &parent).unwrap()
         else {
             panic!("index")
         };
         assert!(coverage.is_valid());
         counts.push(index.attribute_values().len());
         let hash = Sha256::digest(DATA);
-        let input = archive::imprint_input(&message, selected, &index, &hash).unwrap();
+        let input = archive::imprint_input(message.metadata(), selected, &index, &hash).unwrap();
         let expected = Sha256::digest(input.concat());
         token
             .with_info(&reader, |info, _, _| {

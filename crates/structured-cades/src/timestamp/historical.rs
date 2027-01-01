@@ -23,10 +23,11 @@ use structured_asn1::{
 };
 use structured_cms::{
     Octets,
-    stream::Source,
+    stream::{AsyncSource, Refused, Source},
     timestamp::{
         self as tsp, ComputedInput, ImprintAgreement, ImprintContext, ImprintProof, InputFailure,
     },
+    verify::BoundContent,
 };
 use structured_ltv::{
     material::Coverage,
@@ -37,8 +38,10 @@ use structured_pkix::algorithm::digest::AsnDigest;
 
 const FIELD: &str = "cades.historical";
 
+mod asynchronous;
 mod selection;
 mod snapshot;
+pub use asynchronous::{RangedHistoricalInput, RangedSourceError};
 
 /// Caller-established historical edition. Content never chooses a permissive
 /// edition; both `ArchiveV1` editions deliberately have the same attribute OID.
@@ -248,6 +251,14 @@ struct Carried<'s, 'd, E> {
     source: &'s Octets<'d>,
     error: core::marker::PhantomData<E>,
 }
+impl<'s, 'd, E> Carried<'s, 'd, E> {
+    fn new(source: &'s Octets<'d>) -> Self {
+        Self {
+            source,
+            error: core::marker::PhantomData,
+        }
+    }
+}
 impl<E> Source for Carried<'_, '_, E> {
     type Error = StreamError<E>;
     fn stream<W: Work>(
@@ -285,10 +296,10 @@ impl structured_asn1::memory::HashWork for ArchiveValue<'_> {
     }
 }
 
-/// Prepared range recipe. Only descriptors/framing are owned; document bytes
-/// remain original borrowed ranges. Detached acquisition happens once, after
-/// all variant states have been admitted, with no complete-document buffer.
-pub struct HistoricalInput<'input, 'model, 'document, S> {
+/// Everything an edition covers after the content, wherever that content is
+/// kept. Only descriptors and framing are owned; document bytes remain original
+/// borrowed ranges.
+struct Recipe<'input, 'model, 'document> {
     prepared: &'input Preparation<'model, 'document>,
     operation: &'input Reader<'document>,
     prior: Option<&'input Reader<'input>>,
@@ -296,13 +307,21 @@ pub struct HistoricalInput<'input, 'model, 'document, S> {
     edition: Edition,
     framing: Framing,
     parts: OwnedVec<Part<'input>>,
-    payload_at: usize,
     unsigned_at: usize,
     unsigned_header: Option<Header>,
     original_unsigned: Option<&'input [u8]>,
-    payload: Payload<'input, 'document, S>,
     covered: Option<OwnedMap<Node, bool>>,
     matched: Cell<Option<Variant>>,
+}
+
+/// Input of one earlier archive time-stamp over a message held in memory.
+/// Detached acquisition happens once, after all variant states have been
+/// admitted, with no complete-document buffer. A detached source may suspend;
+/// for content that stays in a ranged message use [`RangedHistoricalInput`].
+pub struct HistoricalInput<'input, 'model, 'document, S> {
+    recipe: Recipe<'input, 'model, 'document>,
+    encapsulated: Option<&'input [u8]>,
+    payload: Payload<'input, 'document, S>,
 }
 
 /// Actual matching interpretation, never guessed from the token's date/OID.
@@ -328,7 +347,7 @@ pub enum StreamError<E> {
     Processing(Error),
 }
 
-impl<'s, 'm, 'd, S> HistoricalInput<'s, 'm, 'd, S> {
+impl<'s, 'm, 'd, S: BoundContent> HistoricalInput<'s, 'm, 'd, S> {
     /// Uses a genuine earlier unsigned field, including its original BER
     /// wrapper and EOC. Signed fields, global material fields and the complete
     /// previous attribute multiset are bound to this current owner FIRST.
@@ -363,10 +382,8 @@ impl<'s, 'm, 'd, S> HistoricalInput<'s, 'm, 'd, S> {
         snapshot.parent(prepared, target.owner(), operation)?;
         let mut attributes = snapshot.attributes(view, operation)?;
         let previous = snapshot.previous(prepared, target.owner(), ordinal, operation)?;
-        Self::project(
-            prepared, ordinal, edition, &previous, later, operation, detached,
-        )?
-        .restore(snapshot, view, &mut attributes)
+        let recipe = Recipe::select(prepared, ordinal, edition, &previous, later, operation)?;
+        Self::with_content(recipe.restore(snapshot, view, &mut attributes)?, detached)
     }
     /// Explicit final-message projection. `previous` contains exact prepared
     /// archive occurrence ordinals, not claimed times. Every excluded later
@@ -380,6 +397,72 @@ impl<'s, 'm, 'd, S> HistoricalInput<'s, 'm, 'd, S> {
         later: &[Later<'_, 'm, 'd>],
         operation: &'s Reader<'d>,
         detached: Option<&'s mut S>,
+    ) -> Result<Self, SelectionError> {
+        Self::with_content(
+            Recipe::select(prepared, ordinal, edition, previous, later, operation)?,
+            detached,
+        )
+    }
+
+    fn with_content(
+        recipe: Recipe<'s, 'm, 'd>,
+        detached: Option<&'s mut S>,
+    ) -> Result<Self, SelectionError> {
+        let document = recipe.prepared.document();
+        let message = document.message();
+        if let Some(source) = &detached {
+            source.require(message).map_err(Error::Cms)?;
+        }
+        let at = recipe.prepared.timestamps()[recipe.ordinal]
+            .property()
+            .span()
+            .start;
+        let (encapsulated, payload) = match (recipe.edition, message.is_detached()) {
+            (Edition::Rfc3126, true) => (None, Payload::Absent),
+            (Edition::Rfc3126, false) => (
+                None,
+                match document.require_resident(at)?.content().content() {
+                    Some(content) => Payload::Carried(content),
+                    None => Payload::Absent,
+                },
+            ),
+            (edition, absent) => {
+                let payload = match (edition, absent, detached) {
+                    (Edition::Rfc5126, true, Some(source)) => Payload::Detached(source),
+                    (Edition::Rfc5126, true, None) => return Err(SelectionError::MissingDetached),
+                    _ => Payload::Absent,
+                };
+                let whole = document.require_resident(at)?.encap_content_encoding();
+                (Some(whole), payload)
+            }
+        };
+        Ok(Self {
+            recipe,
+            encapsulated,
+            payload,
+        })
+    }
+}
+
+impl<S> HistoricalInput<'_, '_, '_, S> {
+    /// Whether this input retained original or generated unsigned framing.
+    pub fn framing(&self) -> Framing {
+        self.recipe.framing
+    }
+    /// Last fully completed matching variant, or no matching computation.
+    pub fn matched_variant(&self) -> Option<Variant> {
+        self.recipe.matched.get()
+    }
+}
+
+impl<'s, 'm, 'd> Recipe<'s, 'm, 'd> {
+    fn select(
+        prepared: &'s Preparation<'m, 'd>,
+        ordinal: usize,
+        edition: Edition,
+        previous: &[usize],
+        later: &[Later<'_, 'm, 'd>],
+        operation: &'s Reader<'d>,
     ) -> Result<Self, SelectionError> {
         prepared
             .document()
@@ -425,17 +508,15 @@ impl<'s, 'm, 'd, S> HistoricalInput<'s, 'm, 'd, S> {
             return Err(SelectionError::WrongOccurrence);
         }
         let chosen = selection::choose(prepared, ordinal, edition, previous, later, operation)?;
-        let content = prepared.document().message().content().content();
-        let payload = match (edition, content, detached) {
-            (Edition::Rfc3126, Some(source), _) => Payload::Carried(source),
-            (Edition::Rfc5126, None, Some(source)) => Payload::Detached(source),
-            (Edition::Rfc5126, None, None) => return Err(SelectionError::MissingDetached),
-            _ => Payload::Absent,
-        };
         let mut parts = work.vector();
         let mut covered = work.map();
-        let payload_at = selection::Output::new(&mut parts, &mut covered, &work, target.property())
-            .prefix(prepared, view, target.owner(), edition, operation)?;
+        selection::Output::new(&mut parts, &mut covered, &work, target.property()).signed(
+            prepared,
+            view,
+            target.owner(),
+            edition,
+            operation,
+        )?;
         let unsigned_at = parts.len();
         {
             let mut output =
@@ -458,22 +539,146 @@ impl<'s, 'm, 'd, S> HistoricalInput<'s, 'm, 'd, S> {
             edition,
             framing: Framing::CanonicalDefiniteProjection,
             parts: parts.into_owned(),
-            payload_at,
             unsigned_at,
             unsigned_header: (unsigned_length != 0).then(|| Header::new(0xa1, unsigned_length)),
             original_unsigned: None,
-            payload,
             covered: Some(covered.into_owned()),
             matched: Cell::new(None),
         })
     }
-    /// Whether this input retained original or generated unsigned framing.
-    pub fn framing(&self) -> Framing {
-        self.framing
+
+    /// Starts one state per normative alternative, before any content is read.
+    fn start<'context, 'reader, 'document, P, E>(
+        &self,
+        context: &'context ImprintContext<'reader, 'document, P, E>,
+    ) -> Result<States<'context, 'reader, 'document, P, E>, Refused>
+    where
+        P: AsnDigest<'document>,
+    {
+        self.matched.set(None);
+        let first = context.start()?;
+        let second = if self.edition == Edition::Rfc5126 {
+            Some(context.start()?)
+        } else {
+            None
+        };
+        Ok(States { first, second })
     }
-    /// Last fully completed matching variant, or no matching computation.
-    pub fn matched_variant(&self) -> Option<Variant> {
-        self.matched.get()
+
+    /// Covers everything after the content and compares the alternatives.
+    fn finish<'context, 'document, P, E>(
+        &self,
+        context: &'context ImprintContext<'_, 'document, P, E>,
+        states: States<'context, '_, 'document, P, E>,
+    ) -> Result<ImprintProof<'context>, InputFailure<E>>
+    where
+        P: AsnDigest<'document>,
+    {
+        let States {
+            mut first,
+            mut second,
+        } = states;
+        for part in &self.parts[..self.unsigned_at] {
+            emit(part, &mut first, self.operation, self.prior)?;
+            if let Some(second) = &mut second {
+                emit(part, second, self.operation, self.prior)?;
+            }
+        }
+        if self.edition != Edition::Rfc3126 {
+            if let Some(bytes) = self.original_unsigned {
+                first.write_from(
+                    bytes,
+                    self.prior
+                        .expect("original unsigned belongs to captured source"),
+                )?;
+            } else if let Some(header) = &self.unsigned_header {
+                first.write(header.bytes())?;
+            }
+        }
+        for part in &self.parts[self.unsigned_at..] {
+            if self.original_unsigned.is_some() && self.edition != Edition::Rfc3126 {
+                if let Some(second) = &mut second {
+                    emit(part, second, self.operation, self.prior)?;
+                }
+            } else {
+                emit(part, &mut first, self.operation, self.prior)?;
+                if let Some(second) = &mut second {
+                    emit(part, second, self.operation, self.prior)?;
+                }
+            }
+        }
+        let first = first.finish()?;
+        let second = match second {
+            Some(state) => Some(state.finish()?),
+            None => None,
+        };
+        let a = context.compare(&first)?;
+        let b = match &second {
+            Some(digest) => Some(context.compare(digest)?),
+            None => None,
+        };
+        if a.agreement() == ImprintAgreement::Matches {
+            self.matched.set(Some(if self.edition == Edition::Rfc3126 {
+                Variant::ListedContents
+            } else {
+                Variant::UnsignedField
+            }));
+            Ok(a)
+        } else if let Some(b) = b {
+            if b.agreement() == ImprintAgreement::Matches {
+                self.matched.set(Some(Variant::UnsignedContents));
+            }
+            Ok(b)
+        } else {
+            Ok(a)
+        }
+    }
+}
+
+/// One unfinished digest per normative alternative of the edition.
+struct States<'context, 'reader, 'document, P: AsnDigest<'document>, E> {
+    first: tsp::ImprintState<'context, 'reader, 'document, P, E>,
+    second: Option<tsp::ImprintState<'context, 'reader, 'document, P, E>>,
+}
+impl<'context, 'reader, 'document, P: AsnDigest<'document>, E>
+    States<'context, 'reader, 'document, P, E>
+{
+    fn write(&mut self, bytes: &[u8], origin: &Reader<'_>) -> Result<(), Refused> {
+        self.first.write_from(bytes, origin)?;
+        match &mut self.second {
+            Some(second) => second.write_from(bytes, origin),
+            None => Ok(()),
+        }
+    }
+    fn stream<S: Source<Error = E>>(
+        &mut self,
+        context: &'context ImprintContext<'reader, 'document, P, E>,
+        source: &mut S,
+        origin: &Reader<'_>,
+    ) -> Result<(), Refused> {
+        match &mut self.second {
+            Some(second) => context.stream_from(source, origin, &mut [&mut self.first, second]),
+            None => context.stream_from(source, origin, &mut [&mut self.first]),
+        }
+    }
+    async fn stream_async<S: AsyncSource<Error = E>>(
+        &mut self,
+        context: &'context ImprintContext<'reader, 'document, P, E>,
+        source: &mut S,
+        origin: &Reader<'_>,
+    ) -> Result<(), Refused> {
+        match &mut self.second {
+            Some(second) => {
+                context
+                    .stream_from_async(source, origin, &mut [&mut self.first, second])
+                    .await
+            }
+            None => {
+                context
+                    .stream_from_async(source, origin, &mut [&mut self.first])
+                    .await
+            }
+        }
     }
 }
 
@@ -536,98 +741,21 @@ impl<P, PE, S: Source> ComputedInput<P, PE> for HistoricalInput<'_, '_, '_, S> {
     where
         P: AsnDigest<'document, Error = PE>,
     {
-        self.matched.set(None);
-        let mut first = context.start()?;
-        let mut second = if self.edition == Edition::Rfc5126 {
-            Some(context.start()?)
-        } else {
-            None
-        };
-        for part in &self.parts[..self.payload_at] {
-            emit(part, &mut first, self.operation, self.prior)?;
-            if let Some(second) = &mut second {
-                emit(part, second, self.operation, self.prior)?;
-            }
+        let recipe = &self.recipe;
+        let mut states = recipe.start(context)?;
+        if let Some(whole) = self.encapsulated {
+            states.write(whole, recipe.operation)?;
         }
         match &mut self.payload {
             Payload::Absent => {}
-            Payload::Carried(source) => {
-                let mut source = Carried::<S::Error> {
-                    source,
-                    error: core::marker::PhantomData,
-                };
-                if let Some(second) = &mut second {
-                    context.stream_from(&mut source, self.operation, &mut [&mut first, second])?;
-                } else {
-                    context.stream_from(&mut source, self.operation, &mut [&mut first])?;
-                }
+            Payload::Carried(octets) => {
+                states.stream(context, &mut Carried::new(octets), recipe.operation)?;
             }
             Payload::Detached(source) => {
-                if let Some(second) = &mut second {
-                    context.stream_from(
-                        &mut Lift(*source),
-                        self.operation,
-                        &mut [&mut first, second],
-                    )?;
-                } else {
-                    context.stream_from(&mut Lift(*source), self.operation, &mut [&mut first])?;
-                }
+                states.stream(context, &mut Lift(*source), recipe.operation)?;
             }
         }
-        for part in &self.parts[self.payload_at..self.unsigned_at] {
-            emit(part, &mut first, self.operation, self.prior)?;
-            if let Some(second) = &mut second {
-                emit(part, second, self.operation, self.prior)?;
-            }
-        }
-        if self.edition != Edition::Rfc3126 {
-            if let Some(bytes) = self.original_unsigned {
-                first.write_from(
-                    bytes,
-                    self.prior
-                        .expect("original unsigned belongs to captured source"),
-                )?;
-            } else if let Some(header) = &self.unsigned_header {
-                first.write(header.bytes())?;
-            }
-        }
-        for part in &self.parts[self.unsigned_at..] {
-            if self.original_unsigned.is_some() && self.edition != Edition::Rfc3126 {
-                if let Some(second) = &mut second {
-                    emit(part, second, self.operation, self.prior)?;
-                }
-            } else {
-                emit(part, &mut first, self.operation, self.prior)?;
-                if let Some(second) = &mut second {
-                    emit(part, second, self.operation, self.prior)?;
-                }
-            }
-        }
-        let first = first.finish()?;
-        let second = match second {
-            Some(state) => Some(state.finish()?),
-            None => None,
-        };
-        let a = context.compare(&first)?;
-        let b = match &second {
-            Some(digest) => Some(context.compare(digest)?),
-            None => None,
-        };
-        if a.agreement() == ImprintAgreement::Matches {
-            self.matched.set(Some(if self.edition == Edition::Rfc3126 {
-                Variant::ListedContents
-            } else {
-                Variant::UnsignedField
-            }));
-            Ok(a)
-        } else if let Some(b) = b {
-            if b.agreement() == ImprintAgreement::Matches {
-                self.matched.set(Some(Variant::UnsignedContents));
-            }
-            Ok(b)
-        } else {
-            Ok(a)
-        }
+        recipe.finish(context, states)
     }
 }
 fn emit<'c, 'r, 'd, P: AsnDigest<'d>, E>(
@@ -708,20 +836,8 @@ impl<'m, 'd> super::Context<'_, 'm, 'd> {
     where
         P: for<'scope> structured_cms::provider::SignatureProvider<'scope, Error = PE>,
     {
-        if self.ordinal != input.ordinal
-            || !core::ptr::eq(self.prepared, input.prepared)
-            || input.covered.is_none()
-        {
-            return Err(super::CheckError::Selection(Error::Foreign {
-                at: self.entry.property().span().start,
-            }));
-        }
-        let value = self
-            .entry
-            .value()
-            .ok_or(super::CheckError::Selection(Error::Foreign {
-                at: self.entry.property().span().start,
-            }))?;
+        self.require_recipe(&input.recipe)
+            .map_err(super::CheckError::Selection)?;
         let timestamp = self.check_computed_profile(
             provider,
             path,
@@ -732,25 +848,82 @@ impl<'m, 'd> super::Context<'_, 'm, 'd> {
                 Ok::<(), tsp::ProfileFailure<core::convert::Infallible>>(())
             }),
         )?;
-        let coverage = Coverage::for_token(
-            ISSUER,
-            self.prepared.document().snapshot(),
-            self.entry.owner(),
-            self.entry.property(),
-            Node::of(value.span()),
-            Purpose::Archive,
-            input
-                .covered
-                .take()
-                .ok_or(super::CheckError::Selection(Error::Foreign {
-                    at: self.entry.property().span().start,
-                }))?,
-        );
+        self.complete(timestamp, &mut input.recipe)
+            .map_err(super::CheckError::Selection)
+    }
+
+    /// Checks as [`Self::check_historical`] does, over detached content whose
+    /// source may suspend.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::check_historical`] refuses. Dropping the future issues no
+    /// receipt, and `input` can be used again.
+    #[expect(
+        clippy::result_large_err,
+        reason = "original profile causes stay unboxed on refusal"
+    )]
+    pub async fn check_historical_async<'a, 'p, P, S: AsyncSource, PE, RE>(
+        &'a self,
+        provider: &'a P,
+        path: &'p structured_ltv::pki::CheckedPath<'d>,
+        certificate_parent: &Reader<'d>,
+        time: &super::CheckTime<'_, 'd>,
+        input: &mut HistoricalInput<'_, 'm, 'd, S>,
+        recognizes: impl FnMut(
+            &tsp::TokenExtension<'_>,
+            &structured_asn1::memory::Execution<'_>,
+        ) -> Result<bool, RE>,
+    ) -> Result<HistoricalChecked<'m, 'd, 'p>, super::CheckError<StreamError<S::Error>, PE, RE>>
+    where
+        P: for<'scope> structured_cms::provider::SignatureProvider<'scope, Error = PE>,
+    {
+        self.require_recipe(&input.recipe)
+            .map_err(super::CheckError::Selection)?;
+        let timestamp = self
+            .check_computed_async(provider, path, certificate_parent, time, input, recognizes)
+            .await?;
+        self.complete(timestamp, &mut input.recipe)
+            .map_err(super::CheckError::Selection)
+    }
+
+    fn foreign(&self) -> Error {
+        Error::Foreign {
+            at: self.entry.property().span().start,
+        }
+    }
+
+    /// An input belongs to one occurrence and issues one receipt.
+    fn require_recipe(&self, recipe: &Recipe<'_, 'm, 'd>) -> crate::Result<()> {
+        if self.ordinal != recipe.ordinal
+            || !core::ptr::eq(self.prepared, recipe.prepared)
+            || recipe.covered.is_none()
+        {
+            return Err(self.foreign());
+        }
+        Ok(())
+    }
+
+    fn complete<'p>(
+        &self,
+        timestamp: Checked<'m, 'd, 'p>,
+        recipe: &mut Recipe<'_, 'm, 'd>,
+    ) -> crate::Result<HistoricalChecked<'m, 'd, 'p>> {
+        let value = self.entry.value().ok_or_else(|| self.foreign())?;
+        let covered = recipe.covered.take().ok_or_else(|| self.foreign())?;
         Ok(HistoricalChecked {
             timestamp,
-            coverage,
-            framing: input.framing,
-            variant: input.matched.get(),
+            coverage: Coverage::for_token(
+                ISSUER,
+                self.prepared.document().snapshot(),
+                self.entry.owner(),
+                self.entry.property(),
+                Node::of(value.span()),
+                Purpose::Archive,
+                covered,
+            ),
+            framing: recipe.framing,
+            variant: recipe.matched.get(),
         })
     }
 }

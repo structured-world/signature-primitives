@@ -11,7 +11,7 @@ use crate::{
     range::RangeSource,
     signature::CoveredError,
 };
-use structured_asn1::{Reader, memory::Work};
+use structured_asn1::{Reader, digest::Digest, memory::Work};
 use structured_cades::{
     basic::{BindError, SignerBinding},
     counters::Paths,
@@ -19,10 +19,14 @@ use structured_cades::{
 use structured_cms::{
     prepare::{self, PrepareError},
     provider::SignatureProvider,
-    verify::{self, ContentMode, DocumentBatch, DocumentChecks},
+    verify::{self, ContentDigests, ContentMode, DocumentBatch, DocumentChecks},
 };
 use structured_ltv::pki::{CounterReceipts, SignerReceipt};
-use structured_pkix::{Certificate, algorithm::digest::AsnDigest, path::EffectiveKey};
+use structured_pkix::{
+    Certificate,
+    algorithm::digest::{Algorithm, AsnDigest},
+    path::EffectiveKey,
+};
 
 /// Original preparation/source/provider failure or completed unsupported input.
 /// Each class remains distinguishable; none can produce a positive receipt.
@@ -48,6 +52,24 @@ pub struct Mathematical<'v, 'p, 'm, 'd, 'a, 's, D, G> {
     prepared: &'v Preparation<'p, 'm, 'd, 'a, 's, D, G>,
     checks: DocumentChecks<'v>,
 }
+
+/// Signature facts and content digests of one complete `ByteRange` pass.
+pub type VerifyResult<'v, 'p, 'm, 'd, 'a, 's, S, P> = Result<
+    (
+        Mathematical<
+            'v,
+            'p,
+            'm,
+            'd,
+            'a,
+            's,
+            <S as RangeSource>::Document,
+            <S as RangeSource>::Generation,
+        >,
+        ContentDigests<'v, P>,
+    ),
+    CheckError<<S as RangeSource>::Error, <P as Digest<'v>>::Error>,
+>;
 
 impl<'v, 'p, 'm, 'd, 'a, 's, D: Copy + Eq, G: Copy + Eq>
     Mathematical<'v, 'p, 'm, 'd, 'a, 's, D, G>
@@ -295,13 +317,19 @@ impl<'p, 'm, 'd, 'a, 's, D: Copy + Eq, G: Copy + Eq> Preparation<'p, 'm, 'd, 'a,
     /// Resolves and verifies the original detached root through the common
     /// asynchronous CMS driver. The source is constructed here from the exact
     /// prepared PDF signature, never accepted as a replacement caller payload.
+    ///
+    /// `digests` names the content digests its time-stamps need. The same pass
+    /// over the covered ranges completes them, and the returned
+    /// [`ContentDigests`] answers the common time-stamp checks, so the file is
+    /// not read again.
     pub async fn verify<'v, S, P>(
         &'v self,
         document: &'v Document<'s, S>,
         provider: &'v P,
         key: EffectiveKey<'v>,
+        digests: &[Algorithm],
         parent: &Reader<'v>,
-    ) -> Result<Mathematical<'v, 'p, 'm, 'd, 'a, 's, D, G>, CheckError<S::Error, P::Error>>
+    ) -> VerifyResult<'v, 'p, 'm, 'd, 'a, 's, S, P>
     where
         'm: 'v,
         'd: 'v,
@@ -312,10 +340,10 @@ impl<'p, 'm, 'd, 'a, 's, D: Copy + Eq, G: Copy + Eq> Preparation<'p, 'm, 'd, 'a,
     {
         let message = self.cms.document().message();
         self.container
-            .require(message, parent)
+            .require_document(self.cms.document(), parent)
             .map_err(|cause| CheckError::Pdf(cause.into()))?;
         let work = parent.execution();
-        if message.signers().len() != 1 || !message.content().is_detached() {
+        if message.signers().len() != 1 || !message.is_detached() {
             return Err(CheckError::Pdf(
                 Error {
                     kind: ErrorKind::Syntax(crate::error::Syntax::Container),
@@ -329,7 +357,7 @@ impl<'p, 'm, 'd, 'a, 's, D: Copy + Eq, G: Copy + Eq> Preparation<'p, 'm, 'd, 'a,
             self.cms.signer(),
             key,
             parent,
-            structured_cms::binding::Scope::Content(message.content().kind()),
+            structured_cms::binding::Scope::Content(message.content_kind()),
         )
         .map_err(CheckError::Prepare)?
         {
@@ -351,6 +379,7 @@ impl<'p, 'm, 'd, 'a, 's, D: Copy + Eq, G: Copy + Eq> Preparation<'p, 'm, 'd, 'a,
             provider,
             message,
             requests.into_owned(),
+            digests,
             ContentMode::Detached,
             parent,
         )
@@ -358,13 +387,16 @@ impl<'p, 'm, 'd, 'a, 's, D: Copy + Eq, G: Copy + Eq> Preparation<'p, 'm, 'd, 'a,
         let mut source = document
             .covered(self.container.signature(), &work)
             .map_err(CheckError::Pdf)?;
-        let checks = batch
+        let (checks, content) = batch
             .run_detached_async(&mut source)
             .await
             .map_err(CheckError::Pass)?;
-        Ok(Mathematical {
-            prepared: self,
-            checks,
-        })
+        Ok((
+            Mathematical {
+                prepared: self,
+                checks,
+            },
+            content,
+        ))
     }
 }

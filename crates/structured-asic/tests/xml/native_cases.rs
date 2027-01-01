@@ -17,6 +17,7 @@ use structured_cms::{
 };
 use structured_pkix::{
     Certificate,
+    algorithm::digest::Algorithm,
     path::EffectiveKey,
     temporal::{Instant, LeapTable},
 };
@@ -561,6 +562,7 @@ fn native_detached_cades_checks_all_original_roots_and_exact_payload_in_one_pass
                     parent: &parent,
                     provider: &provider,
                     requests: requests.into_owned(),
+                    digests: &[Algorithm::Sha256],
                 },
                 &payload,
             ));
@@ -569,9 +571,21 @@ fn native_detached_cades_checks_all_original_roots_and_exact_payload_in_one_pass
                     assert!(missing);
                     assert_eq!(provider.starts.get(), 0);
                 }
-                Ok(checked) => {
+                Ok((checked, digests)) => {
                     assert!(!missing);
                     assert_eq!(checked.payload(), payload.id());
+                    // The same member pass serves later checks of this message.
+                    assert!(
+                        digests
+                            .find(
+                                message.metadata(),
+                                &provider,
+                                Algorithm::Sha256,
+                                &parent.execution()
+                            )
+                            .unwrap()
+                            .is_some()
+                    );
                     assert_eq!(checked.checks().checks().len(), 2);
                     for answer in checked.checks().checks() {
                         if valid {

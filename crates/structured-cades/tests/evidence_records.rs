@@ -2,8 +2,12 @@
 
 #[path = "evidence_records/asynchronous.rs"]
 mod asynchronous;
+#[path = "support/content.rs"]
+mod content_fixture;
 #[path = "support/crl.rs"]
 mod crl_fixture;
+#[path = "evidence_records/ranged.rs"]
+mod ranged;
 mod support;
 use p256::ecdsa::SigningKey;
 use sha2::{Digest, Sha256};
@@ -19,6 +23,7 @@ use structured_cms::{
 };
 use structured_pkix::{
     Certificate,
+    algorithm::digest::Algorithm,
     path::EffectiveKey,
     temporal::{Instant, LeapTable},
 };
@@ -557,8 +562,12 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
         )
         .unwrap();
         let view = prepared.evidence(0, &parent).unwrap().unwrap();
+        // Either proof alternative names the algorithm its Hm is needed under.
+        let asked = prepared.content_digests(&parent).unwrap();
+        assert_eq!(&asked[..], &[Algorithm::Sha256], "record={record_proof}");
         for decision in [Decision::Valid, Decision::Unknown, Decision::Invalid] {
             let provider = Oracle::new();
+            let digests = content_fixture::digests(&provider, &message, &asked, &parent, None);
             let checked = view
                 .check_poe(
                     &provider,
@@ -566,7 +575,7 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
                     &authorities,
                     &utc,
                     Instant::new(1_767_312_000, 0).unwrap(),
-                    None::<&mut structured_cades::timestamp::NoDetached>,
+                    Some(&digests),
                     |_, _, _| Ok::<_, Infallible>(true),
                     |_, _| Ok::<_, Infallible>(decision),
                 )
@@ -695,6 +704,9 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
     )
     .unwrap();
     let provider = Oracle::new();
+    let asked = poe_prepared.content_digests(&poe_parent).unwrap();
+    assert_eq!(&asked[..], &[Algorithm::Sha256], "two proofs, one digest");
+    let digests = content_fixture::digests(&provider, &poe_message, &asked, &poe_parent, None);
     let mut checked = Vec::new();
     for ordinal in 0..poe_prepared.evidence_records() {
         checked.push(
@@ -708,7 +720,7 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
                     &authorities,
                     &utc,
                     Instant::new(1_767_312_000, 0).unwrap(),
-                    None::<&mut structured_cades::timestamp::NoDetached>,
+                    Some(&digests),
                     |_, _, _| Ok::<_, Infallible>(true),
                     |_, _| Ok::<_, Infallible>(Decision::Valid),
                 )
@@ -848,6 +860,8 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
         .archive(newer_receipt.timestamps().start, &index, &mixed_parent)
         .unwrap();
     let later = structured_cades::timestamp::historical::Later::record(&archive).unwrap();
+    let asked = mixed_prepared.content_digests(&mixed_parent).unwrap();
+    let digests = content_fixture::digests(&provider, &mixed_message, &asked, &mixed_parent, None);
     let older = old_view
         .check_poe_with_later(
             &provider,
@@ -855,7 +869,7 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
             &authorities,
             &utc,
             reference,
-            None::<&mut structured_cades::timestamp::NoDetached>,
+            Some(&digests),
             &[later],
             |_, _, _| Ok::<_, Infallible>(true),
             |_, _| Ok::<_, Infallible>(Decision::Valid),
@@ -1113,10 +1127,18 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
         bytes: b"payload",
         passes: Cell::new(0),
     };
+    let first_pass = Oracle::new();
+    let digests = content_fixture::digests(
+        &first_pass,
+        &external_message,
+        &[Algorithm::Sha256],
+        &external_parent,
+        Some(b"payload"),
+    );
     let external_checked = external_view
         .check_external(
             external_envelope,
-            &mut payload,
+            &mut digests.reread(&mut payload).unwrap(),
             &external_provider,
             &external_parent,
             &authorities,
@@ -1214,7 +1236,7 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
                 &authorities,
                 &utc,
                 reference,
-                None::<&mut structured_cades::timestamp::NoDetached>,
+                None,
                 |_, _, _| Ok::<_, Infallible>(true),
                 |_, _| Ok::<_, Infallible>(Decision::Valid),
             )
@@ -1269,11 +1291,26 @@ fn internal_record_reuses_checked_paths_and_exact_tokens_without_rechecking_cryp
         bytes: b"payload",
         passes: Cell::new(0),
     };
+    let first_pass = Oracle::new();
+    // A record over the whole message asks for no content digest.
+    assert!(
+        external_prepared
+            .content_digests(&external_parent)
+            .unwrap()
+            .is_empty()
+    );
+    let digests = content_fixture::digests(
+        &first_pass,
+        &external_message,
+        &[Algorithm::Sha256],
+        &external_parent,
+        None,
+    );
     assert!(
         external_view
             .check_external(
                 envelope,
-                &mut detached,
+                &mut digests.reread(&mut detached).unwrap(),
                 &provider,
                 &external_parent,
                 &authorities,

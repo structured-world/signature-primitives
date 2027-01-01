@@ -295,28 +295,26 @@ fn original_document_batch_keeps_one_payload_pass_and_actual_result_identity() {
     }
     let batch = verify::DocumentBatch::prepare(
         &oracle,
-        &data,
+        data.metadata(),
         requests.into_owned(),
+        &[],
         verify::ContentMode::Carried,
         &parent,
     )
     .unwrap();
-    let checked = batch.run_carried().unwrap();
+    let (checked, digests) = batch.run_carried(&data).unwrap();
     assert_eq!(checked.checks().len(), 2);
-    assert!(core::ptr::eq(checked.message(), core::ptr::from_ref(&data)));
+    assert!(core::ptr::eq(checked.message(), data.metadata()));
     for answer in checked.checks() {
         assert_eq!(answer.signature(), Some(SignatureAnswer::Valid));
-        checked.require(&data, answer, &parent.execution()).unwrap();
-        assert!(
-            checked
-                .require(&other, answer, &parent.execution())
-                .is_err()
-        );
+        let work = parent.execution();
+        checked.require(data.metadata(), answer, &work).unwrap();
+        assert!(checked.require(other.metadata(), answer, &work).is_err());
     }
     assert_eq!(oracle.starts.get(), 1);
     assert_eq!(oracle.finishes.get(), 1);
     assert_eq!(oracle.verifications.get(), 2);
-    drop(checked);
+    drop((checked, digests));
     assert_eq!(memory.used(), held);
 }
 
@@ -351,8 +349,9 @@ fn document_mode_is_checked_before_states_and_detached_input_is_explicit() {
     assert!(
         verify::DocumentBatch::prepare(
             &oracle,
-            &data,
+            data.metadata(),
             requests(),
+            &[],
             verify::ContentMode::Carried,
             &parent
         )
@@ -361,14 +360,15 @@ fn document_mode_is_checked_before_states_and_detached_input_is_explicit() {
     assert_eq!(oracle.starts.get(), 0);
     let batch = verify::DocumentBatch::prepare(
         &oracle,
-        &data,
+        data.metadata(),
         requests(),
+        &[],
         verify::ContentMode::Detached,
         &parent,
     )
     .unwrap();
     let mut source = [&b"sam"[..], &b"ple"[..]];
-    let checked = batch.run_detached(&mut source).unwrap();
+    let (checked, _) = batch.run_detached(&mut source).unwrap();
     assert_eq!(
         checked.checks()[0].signature(),
         Some(SignatureAnswer::Valid)

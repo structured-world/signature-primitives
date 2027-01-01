@@ -111,12 +111,70 @@ pub struct Message<'a, S: RangeSource> {
     parser: &'a Parser,
     stamp: Stamp<S::Document, S::Generation>,
     span: Span,
+    envelopes: [Envelope; 3],
     version: Fragment,
     algorithms: Fragment,
     encapsulated: Encapsulation,
     // Certificates, revocations and signers, in one original run.
     rest: Fragment,
     page: NonZeroUsize,
+}
+
+/// Original framing of one container around the message's fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Envelope {
+    /// The tag and length octets.
+    pub header: Span,
+    /// The contents, without the end-of-contents octets of an indefinite form.
+    pub contents: Span,
+    /// Whether the length is indefinite, so two zero octets follow the contents.
+    pub indefinite: bool,
+}
+
+/// A container being read, whose end is not known yet.
+struct Opened {
+    start: u64,
+    contents: u64,
+    indefinite: bool,
+}
+
+impl Opened {
+    fn enter<S: RangeSource>(
+        frames: &mut FrameReader<'_, S>,
+        frame: Frame,
+        field: &'static str,
+    ) -> Result<Self, Error<S::Error>> {
+        let start = frame.start();
+        let indefinite = frame.contents().is_none();
+        frames.enter(frame, field)?;
+        Ok(Self {
+            start,
+            contents: frames.offset(),
+            indefinite,
+        })
+    }
+
+    async fn close<S: RangeSource>(
+        self,
+        frames: &mut FrameReader<'_, S>,
+        field: &'static str,
+    ) -> Result<Envelope, Error<S::Error>> {
+        close(frames, field).await?;
+        // X.690 §8.1.5: the end-of-contents octets are two, and were just read.
+        // https://www.itu.int/rec/T-REC-X.690-202102-I/en
+        let end = frames.offset() - if self.indefinite { 2 } else { 0 };
+        Ok(Envelope {
+            header: Span {
+                start: self.start,
+                length: self.contents - self.start,
+            },
+            contents: Span {
+                start: self.contents,
+                length: end - self.contents,
+            },
+            indefinite: self.indefinite,
+        })
+    }
 }
 
 struct Encapsulation {
@@ -175,13 +233,13 @@ impl<'a, S: RangeSource> Message<'a, S> {
 
         let envelope = frames.expect(sequence, ENVELOPE).await?;
         let start = envelope.start();
-        frames.enter(envelope, ENVELOPE)?;
+        let envelope = Opened::enter(&mut frames, envelope, ENVELOPE)?;
         let kind = frames.expect(Tag::primitive(universal::OID), TYPE).await?;
         let kind = frames.take(kind).await?;
         require_signed_data(&kind, parser, start).map_err(Error::Message)?;
         let wrapper = frames.expect(Tag::context(true, 0), WRAPPER).await?;
         let start = wrapper.start();
-        frames.enter(wrapper, WRAPPER)?;
+        let wrapper = Opened::enter(&mut frames, wrapper, WRAPPER)?;
         let signed = frames
             .next(WRAPPER)
             .await?
@@ -190,7 +248,7 @@ impl<'a, S: RangeSource> Message<'a, S> {
         if signed.tag() != sequence {
             return Err(Error::schema(ErrorCode::UnexpectedTag, SIGNED, start));
         }
-        frames.enter(signed, SIGNED)?;
+        let signed = Opened::enter(&mut frames, signed, SIGNED)?;
 
         let version = frames
             .expect(Tag::primitive(universal::INTEGER), "signedData.version")
@@ -206,13 +264,13 @@ impl<'a, S: RangeSource> Message<'a, S> {
         let encapsulated = required(&mut frames, sequence, ENCAPSULATED).await?;
         let encapsulated = encapsulation(&mut frames, encapsulated).await?;
         let rest = frames.take_rest("signedData.signerInfos").await?;
-        close(&mut frames, SIGNED).await?;
+        let signed = signed.close(&mut frames, SIGNED).await?;
         let span = Span {
             start,
             length: frames.offset() - start,
         };
-        close(&mut frames, WRAPPER).await?;
-        close(&mut frames, ENVELOPE).await?;
+        let wrapper = wrapper.close(&mut frames, WRAPPER).await?;
+        let envelope = envelope.close(&mut frames, ENVELOPE).await?;
         close(&mut frames, ENVELOPE).await?;
         frames
             .window()
@@ -223,6 +281,7 @@ impl<'a, S: RangeSource> Message<'a, S> {
             parser,
             stamp,
             span,
+            envelopes: [envelope, wrapper, signed],
             version,
             algorithms,
             encapsulated,
@@ -288,6 +347,63 @@ impl<'a, S: RangeSource> Message<'a, S> {
             carrier,
             page: self.page,
         })
+    }
+
+    /// The whole original `encapContentInfo`, content and framing included.
+    ///
+    /// Historical archive time-stamps cover these octets as they were written,
+    /// so BER lengths and end-of-contents octets are part of them.
+    #[must_use]
+    pub fn encapsulated(&self) -> Original<'a, S> {
+        self.original(self.encapsulated.span)
+    }
+
+    /// The whole original `ContentInfo` the source holds.
+    #[must_use]
+    pub fn document(&self) -> Original<'a, S> {
+        self.original(Span {
+            start: 0,
+            length: self.stamp.length,
+        })
+    }
+
+    /// One original range of [`Self::document`], or `None` outside it.
+    #[must_use]
+    pub fn range(&self, span: Span) -> Option<Original<'a, S>> {
+        let end = span.start.checked_add(span.length)?;
+        (end <= self.stamp.length).then(|| self.original(span))
+    }
+
+    /// The `ContentInfo`, its `[0]` content wrapper and the `SignedData`, from
+    /// the outside in, as the document frames them.
+    ///
+    /// A reduced message, as RFC 4998 Appendix A covers, keeps the octets
+    /// between these headers and changes only the lengths.
+    #[must_use]
+    pub fn envelopes(&self) -> [Envelope; 3] {
+        self.envelopes
+    }
+
+    fn original(&self, span: Span) -> Original<'a, S> {
+        Original {
+            source: self.source,
+            parser: self.parser,
+            stamp: self.stamp,
+            span,
+            page: self.page,
+        }
+    }
+
+    /// Whether [`Self::metadata`] of this very message gave `metadata`.
+    ///
+    /// Equal octets of another message do not count. `signerInfos` is always
+    /// written and borrows the held run, so its address names the message.
+    #[must_use]
+    pub fn produced(&self, metadata: &Metadata<'_>) -> bool {
+        self.rest
+            .as_bytes()
+            .as_ptr_range()
+            .contains(&metadata.signer_set_element().as_bytes().as_ptr())
     }
 
     fn open<'m>(&'m self, held: &'m Fragment, field: &'static str) -> crate::Result<Reader<'m>> {
@@ -377,6 +493,56 @@ impl<S: RangeSource> AsyncSource for Payload<'_, S> {
             return Err(Error::Source(InputError::Contract { range: span }));
         }
         frames.window().check(span).map_err(refused)
+    }
+}
+
+/// One original range of the message, replayed octet for octet.
+///
+/// Every pass is made under the stamp of [`Message::read`], so a source that
+/// has changed since, or ends early, fails the pass.
+pub struct Original<'a, S: RangeSource> {
+    source: &'a S,
+    parser: &'a Parser,
+    stamp: Stamp<S::Document, S::Generation>,
+    span: Span,
+    page: NonZeroUsize,
+}
+
+impl<S: RangeSource> Original<'_, S> {
+    /// Acquires in reads of at most `page` octets instead of the page the
+    /// message was read with. One page is held during a pass.
+    #[must_use]
+    pub fn paged(self, page: NonZeroUsize) -> Self {
+        Self { page, ..self }
+    }
+
+    /// Where the range lies in the source.
+    #[must_use]
+    pub fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl<S: RangeSource> AsyncSource for Original<'_, S> {
+    type Error = Error<S::Error>;
+
+    async fn stream<'q, W: Work + 'q, R: Receiver + 'q>(
+        &'q mut self,
+        receiver: &'q mut R,
+        execution: &'q W,
+    ) -> Result<(), Self::Error> {
+        let refused = |error| Error::acquisition(error, ENVELOPE);
+        let work = execution.execution_for(self.parser);
+        let span = self.span;
+        let mut window =
+            Window::paged(self.source, self.stamp, span, work, self.page).map_err(refused)?;
+        let mut offset = span.start;
+        while offset < span.end() {
+            let chunk = window.chunk_at(offset, span.end()).await.map_err(refused)?;
+            receiver.write(chunk).map_err(Error::Receiver)?;
+            offset += chunk.len() as u64;
+        }
+        window.check(span).map_err(refused)
     }
 }
 

@@ -49,6 +49,15 @@ has changed since fails both the read and every replay. `Error` separates source
 failures, malformed messages with resource refusals, and a stopped receiver.
 Dropping a future cancels it and releases what it held.
 
+`verify::DocumentBatch` checks the selected signers over `Metadata` and computes the
+further content digests the caller names, all in one pass: `run_carried` over a
+resident message, `run_ranged` over a ranged one, `run_detached` and
+`run_detached_async` over separate content. It returns `DocumentChecks` and
+`ContentDigests`. The digests belong to that message and provider instance; using
+them with another is an error. A later check that has to read detached content again
+takes it through `ContentDigests::reread`, which refuses octets other than those of
+the first pass. An interrupted pass returns neither.
+
 ## Constructing timestamp requests
 
 `timestamp::NewRequest::encode_der` encodes an RFC3161 request over an original

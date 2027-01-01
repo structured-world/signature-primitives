@@ -609,6 +609,12 @@ impl Fragment {
         }
     }
 
+    /// The held octets, exactly as the source gave them.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Reads the elements at their original offsets, depth, path and indices,
     /// as if the reader had reached them through the whole document.
     ///

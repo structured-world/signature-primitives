@@ -271,8 +271,14 @@ fn append_timestamp_with_fields(
     }
 }
 
-fn append_approval(pdf: &mut support::Pdf, root: &[u8], leaf: &[u8], key: &SigningKey) {
-    const CAPACITY: usize = 4096;
+/// Appends an approval whose content timestamp covers the same byte ranges.
+fn append_approval(
+    pdf: &mut support::Pdf,
+    root: &[u8],
+    (leaf, key): (&[u8], &SigningKey),
+    (tsa, tsa_key): (&[u8], &SigningKey),
+) {
+    const CAPACITY: usize = 8192;
     let dictionary = format!(
         "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached /M (D:20260101000000Z) /ByteRange [0 0000000000 0000000000 0000000000] /Contents <{}> >>",
         "0".repeat(CAPACITY * 2)
@@ -299,18 +305,22 @@ fn append_approval(pdf: &mut support::Pdf, root: &[u8], leaf: &[u8], key: &Signi
             .unwrap();
     pdf.bytes[at..at + placeholder.len()].copy_from_slice(numbers.as_bytes());
     let input = [&pdf.bytes[..start], &pdf.bytes[end..]].concat();
+    let token = timestamp_token_serial(&Sha256::digest(&input), root, tsa, tsa_key, 20);
     let signer = crypto::signer(
         Some(structured_cms::oid::DATA.as_bytes()),
         &input,
         leaf,
         key,
-        &[],
+        &[crypto::attribute(
+            structured_cms::oid::CONTENT_TIMESTAMP.as_bytes(),
+            &token,
+        )],
         &[],
     );
     let cms = crypto::message(
         structured_cms::oid::DATA.as_bytes(),
         None,
-        &[root.to_vec(), leaf.to_vec()],
+        &[root.to_vec(), leaf.to_vec(), tsa.to_vec()],
         &[],
         &[signer],
     );
@@ -338,7 +348,7 @@ fn each_approval_root_keeps_its_own_revision_and_timestamp_coverage() {
     for later in [false, true] {
         let mut pdf = signed_pdf(&root, &leaf, &signer, false);
         append_timestamp(&mut pdf, &root, &tsa, &timestamp_key, None);
-        append_approval(&mut pdf, &root, &leaf, &signer);
+        append_approval(&mut pdf, &root, (&leaf, &signer), (&tsa, &timestamp_key));
         if later {
             append_timestamp_with_fields(&mut pdf, &root, &tsa, &timestamp_key, None, &[21]);
         }
@@ -410,14 +420,54 @@ fn each_approval_root_keeps_its_own_revision_and_timestamp_coverage() {
         .unwrap() else {
             panic!("the later approval requires its own real path")
         };
-        let mathematical = support::ready(prepared.verify(
+        let asked = common.content_digests(&parent).unwrap();
+        let (mathematical, digests) = support::ready(prepared.verify(
             &document,
             &oracle,
             signer_path.members().last().unwrap().key(),
+            &asked,
             &parent,
         ))
         .unwrap();
         assert!(mathematical.input_verified());
+        // The ranges were read once: the content timestamp takes their digest.
+        let content_tsa = message
+            .certificates()
+            .iter()
+            .find(|value| value.as_bytes() == tsa)
+            .unwrap();
+        let PathOutcome::Accepted(content_path) = pki::check_path(
+            &[content_tsa],
+            Anchor::from_certificate(signer_anchor),
+            &context,
+        )
+        .unwrap() else {
+            panic!("actual content timestamp path")
+        };
+        let content_utc = structured_pkix::temporal::LeapTable::new(0, 2_000_000_000, &[]).unwrap();
+        let time = structured_cades::timestamp::CheckTime {
+            utc: &content_utc,
+            reference: None,
+            policy_accuracy: None,
+        };
+        let imprint = structured_cades::timestamp::with_token(&common, 0, &parent, |selected| {
+            selected
+                .check_content(
+                    &oracle,
+                    &content_path,
+                    &parent,
+                    &time,
+                    Some(&digests),
+                    |_, _| Ok::<_, core::convert::Infallible>(true),
+                )
+                .map(|checked| checked.imprint)
+                .map_err(|cause| format!("{cause:?}"))
+        })
+        .unwrap();
+        assert_eq!(
+            imprint,
+            structured_cms::timestamp::ImprintAgreement::Matches
+        );
         let binding = mathematical
             .bind(signer_certificate, Some(&signer_path), &oracle, &parent)
             .unwrap();
@@ -736,10 +786,11 @@ fn vri_timestamp_hashes_signature_content_not_the_complete_cms_or_vri_name() {
         else {
             panic!("actual original VRI root path")
         };
-        let mathematical = support::ready(prepared.verify(
+        let (mathematical, _) = support::ready(prepared.verify(
             &document,
             &oracle,
             signer_path.members().last().unwrap().key(),
+            &[],
             &parent,
         ))
         .unwrap();
@@ -972,10 +1023,11 @@ fn actual_pdf_range_and_signer_binding_do_not_require_forbidden_cms_signing_time
         else {
             panic!("native original certificate path must validate")
         };
-        let mathematical = support::ready(prepared.verify(
+        let (mathematical, _) = support::ready(prepared.verify(
             &document,
             &oracle,
             path.members().last().unwrap().key(),
+            &[],
             &parent,
         ))
         .unwrap();
@@ -1264,10 +1316,11 @@ fn check_levels(
     else {
         panic!("actual original root path")
     };
-    let mathematical = support::ready(prepared.verify(
+    let (mathematical, _) = support::ready(prepared.verify(
         &document,
         &oracle,
         path.members().last().unwrap().key(),
+        &[],
         &parent,
     ))
     .unwrap();

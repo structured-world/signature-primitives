@@ -1,10 +1,14 @@
 //! Scoped computed imprints: alternatives and Merkle roots without double hashing.
 
-use super::{ImprintAgreement, ImprintError, MessageImprint};
-use crate::{Error, binding::DigestBinding, digest::DigestError, provider::Finished};
+use super::{HashAlgorithmReading, ImprintAgreement, ImprintError, MessageImprint};
+use crate::provider::{Finished, SignatureProvider};
+use crate::signed::Metadata;
+use crate::verify::ContentDigests;
+use crate::{Error, binding::DigestBinding, digest::DigestError};
 use core::cell::{Cell, RefCell};
 use structured_asn1::{Reader, Span, digest::Resolution, memory::OwnedVec};
-use structured_pkix::algorithm::digest::AsnDigest;
+use structured_pkix::AlgorithmIdentifier;
+use structured_pkix::algorithm::digest::{self, AsnDigest};
 
 /// An input recipe executes under the token's one resolved digest identity.
 ///
@@ -91,6 +95,7 @@ impl Expected<'_> {
 pub struct ImprintContext<'reader, 'document, P: AsnDigest<'document>, E> {
     provider: &'document P,
     identity: P::Identity,
+    algorithm: AlgorithmIdentifier<'document>,
     reader: &'reader Reader<'document>,
     expected: Expected<'document>,
     field: &'static str,
@@ -211,25 +216,66 @@ impl<'reader, 'document, P: AsnDigest<'document>, E> ImprintContext<'reader, 'do
         source: &mut S,
         states: &mut [&mut ImprintState<'context, 'reader, 'document, P, E>],
     ) -> Result<(), crate::stream::Refused> {
+        self.stream_async_with(source, states, &self.reader.execution())
+            .await
+    }
+
+    /// Streams another original source as [`Self::stream_from`] does, with
+    /// acquisition that may suspend.
+    pub async fn stream_from_async<'context, S: crate::stream::AsyncSource<Error = E>>(
+        &'context self,
+        source: &mut S,
+        origin: &Reader<'_>,
+        states: &mut [&mut ImprintState<'context, 'reader, 'document, P, E>],
+    ) -> Result<(), crate::stream::Refused> {
+        self.stream_async_with(source, states, &origin.execution_query(self.reader))
+            .await
+    }
+
+    async fn stream_async_with<'context, S, W>(
+        &'context self,
+        source: &mut S,
+        states: &mut [&mut ImprintState<'context, 'reader, 'document, P, E>],
+        execution: &W,
+    ) -> Result<(), crate::stream::Refused>
+    where
+        S: crate::stream::AsyncSource<Error = E>,
+        W: structured_asn1::memory::Work,
+    {
+        self.admit_states(states)?;
+        let result = crate::stream::run_async(
+            source,
+            &mut Fanout { states },
+            execution,
+            self.field,
+            self.span.start,
+        )
+        .await;
+        self.retain(result)
+    }
+
+    fn admit_states(
+        &self,
+        states: &[&mut ImprintState<'_, 'reader, 'document, P, E>],
+    ) -> Result<(), crate::stream::Refused> {
         self.admit()?;
         if states.is_empty() {
             return Err(self.refuse(ImprintError::IncompleteInput));
         }
-        for state in &*states {
+        for state in states {
             self.admit()?;
             if !core::ptr::eq(&raw const state.context.owner, &raw const self.owner) {
                 return Err(self.refuse(ImprintError::ForeignInput));
             }
         }
-        match crate::stream::run_async(
-            source,
-            &mut Fanout { states },
-            &self.reader.execution(),
-            self.field,
-            self.span.start,
-        )
-        .await
-        {
+        Ok(())
+    }
+
+    fn retain(
+        &self,
+        result: Result<(), crate::stream::StreamError<E, crate::stream::Refused>>,
+    ) -> Result<(), crate::stream::Refused> {
+        match result {
             Ok(()) => Ok(()),
             Err(crate::stream::StreamError::Source(cause)) => Err(self.refuse(ImprintError::Pass(
                 crate::stream::StreamError::Source(cause),
@@ -237,6 +283,7 @@ impl<'reader, 'document, P: AsnDigest<'document>, E> ImprintContext<'reader, 'do
             Err(crate::stream::StreamError::Processing(cause)) => Err(self.refuse(
                 ImprintError::Pass(crate::stream::StreamError::Processing(cause)),
             )),
+            // State writes already retained the original callback cause.
             Err(crate::stream::StreamError::Callback(_)) => Err(crate::stream::Refused),
         }
     }
@@ -264,16 +311,7 @@ impl<'reader, 'document, P: AsnDigest<'document>, E> ImprintContext<'reader, 'do
         S: crate::stream::Source<Error = E>,
         W: structured_asn1::memory::Work,
     {
-        self.admit()?;
-        if states.is_empty() {
-            return Err(self.refuse(ImprintError::IncompleteInput));
-        }
-        for state in &*states {
-            self.admit()?;
-            if !core::ptr::eq(&raw const state.context.owner, &raw const self.owner) {
-                return Err(self.refuse(ImprintError::ForeignInput));
-            }
-        }
+        self.admit_states(states)?;
         let result = crate::stream::run(
             source,
             &mut Fanout { states },
@@ -281,18 +319,9 @@ impl<'reader, 'document, P: AsnDigest<'document>, E> ImprintContext<'reader, 'do
             self.field,
             self.span.start,
         );
-        match result {
-            Ok(()) => Ok(()),
-            Err(crate::stream::StreamError::Source(cause)) => Err(self.refuse(ImprintError::Pass(
-                crate::stream::StreamError::Source(cause),
-            ))),
-            Err(crate::stream::StreamError::Processing(cause)) => Err(self.refuse(
-                ImprintError::Pass(crate::stream::StreamError::Processing(cause)),
-            )),
-            // State writes already retained the original callback cause.
-            Err(crate::stream::StreamError::Callback(_)) => Err(crate::stream::Refused),
-        }
+        self.retain(result)
     }
+
     /// Compares one completed output with the original declared hash. Other
     /// candidates can be completed and compared without another payload pass.
     pub fn compare<'context>(
@@ -304,6 +333,50 @@ impl<'reader, 'document, P: AsnDigest<'document>, E> ImprintContext<'reader, 'do
             return Err(self.refuse(ImprintError::ForeignInput));
         }
         self.compare_output(&digest.output)
+    }
+
+    /// Compares the imprint with the whole content of `message`, out of the
+    /// digests its content pass completed. Nothing is read or hashed again.
+    ///
+    /// # Errors
+    /// Digests of another message or provider, an algorithm the pass was not
+    /// asked for, or a refused lookup or comparison. None of them is a result
+    /// of the comparison.
+    /// # Panics
+    /// If the provider identity was resolved without a readable algorithm,
+    /// which the construction of this context excludes.
+    pub fn compare_content<PE>(
+        &self,
+        digests: &impl CompletedContent<PE>,
+        message: &Metadata<'_>,
+    ) -> Result<ImprintProof<'_>, ContentInputError<PE>> {
+        let work = self.reader.execution();
+        let algorithm = digest::algorithm(&self.algorithm, &work).map_err(|cause| {
+            ContentInputError::Check(crate::verify::CheckError::Processing(Error::pkix(cause)))
+        })?;
+        let Resolution::Supported(algorithm) = algorithm else {
+            unreachable!("the context holds an identity of this algorithm");
+        };
+        let result = digests.agree(
+            message,
+            core::ptr::from_ref(self.provider).cast(),
+            algorithm,
+            self.expected.bytes(),
+            self.reader,
+            (self.field, self.span),
+        )?;
+        Ok(self.proof(&result))
+    }
+
+    fn proof(&self, result: &DigestBinding) -> ImprintProof<'_> {
+        ImprintProof {
+            owner: &self.owner,
+            agreement: match result {
+                DigestBinding::Matches => ImprintAgreement::Matches,
+                DigestBinding::Differs => ImprintAgreement::Differs,
+                DigestBinding::Malformed(_) => ImprintAgreement::MalformedHash,
+            },
+        }
     }
 
     // RFC4998 §4.2(5) permits an explicit tree identity distinct from the
@@ -323,14 +396,7 @@ impl<'reader, 'document, P: AsnDigest<'document>, E> ImprintContext<'reader, 'do
             self.span,
         )
         .map_err(|cause| self.refuse(ImprintError::Comparison(cause)))?;
-        Ok(ImprintProof {
-            owner: &self.owner,
-            agreement: match result {
-                DigestBinding::Matches => ImprintAgreement::Matches,
-                DigestBinding::Differs => ImprintAgreement::Differs,
-                DigestBinding::Malformed(_) => ImprintAgreement::MalformedHash,
-            },
-        })
+        Ok(self.proof(&result))
     }
 
     // A private format kernel may derive its root under an explicit different
@@ -502,6 +568,71 @@ impl<P, PE, S: crate::stream::Source> ComputedInput<P, PE> for RawInput<'_, S> {
     }
 }
 
+/// [`ContentDigests`] of a provider failing with `PE`, whatever lifetime the
+/// provider ran under. That is not the lifetime of the token being checked.
+///
+/// Nothing else implements it, so no other digest can stand for the content.
+pub trait CompletedContent<PE>: completed::Agree<PE> {}
+impl<PE, D: completed::Agree<PE>> CompletedContent<PE> for D {}
+
+mod completed {
+    use super::{ContentInputError, DigestBinding, Metadata, Reader, Span, digest};
+
+    pub trait Agree<PE> {
+        fn agree(
+            &self,
+            message: &Metadata<'_>,
+            provider: *const (),
+            algorithm: digest::Algorithm,
+            expected: &[u8],
+            reader: &Reader<'_>,
+            at: (&'static str, Span),
+        ) -> Result<DigestBinding, ContentInputError<PE>>;
+    }
+}
+
+impl<'content, P: SignatureProvider<'content>> completed::Agree<P::Error>
+    for ContentDigests<'content, P>
+{
+    fn agree(
+        &self,
+        message: &Metadata<'_>,
+        provider: *const (),
+        algorithm: digest::Algorithm,
+        expected: &[u8],
+        reader: &Reader<'_>,
+        (field, span): (&'static str, Span),
+    ) -> Result<DigestBinding, ContentInputError<P::Error>> {
+        let own = self.provider();
+        if !core::ptr::addr_eq(provider, own) {
+            return Err(ContentInputError::Check(
+                crate::verify::CheckError::Processing(Error::schema(
+                    crate::ErrorCode::ProviderMismatch,
+                    field,
+                    span.start,
+                )),
+            ));
+        }
+        let work = reader.execution();
+        let output = self
+            .find(message, own, algorithm, &work)
+            .map_err(ContentInputError::Check)?
+            .ok_or(ContentInputError::MissingDigest(algorithm))?;
+        crate::binding::matches_digest(own, output.finished(), expected, &work, field, span)
+            .map_err(|cause| ContentInputError::Check(crate::verify::bind_error(cause)))
+    }
+}
+
+/// Why completed content digests could not answer for an imprint.
+#[derive(Debug)]
+pub enum ContentInputError<PE> {
+    /// The receipt is foreign, or its lookup or comparison was refused.
+    Check(crate::verify::CheckError<PE>),
+    /// The content pass was not asked for this algorithm. Nothing is known
+    /// about the imprint, so this is no mismatch.
+    MissingDigest(digest::Algorithm),
+}
+
 /// Ordinary asynchronous covered bytes, without buffering the whole payload.
 pub struct AsyncRawInput<'source, S>(&'source mut S);
 impl<'source, S> AsyncRawInput<'source, S> {
@@ -567,6 +698,9 @@ fn make_context<'reader, 'a, P: AsnDigest<'a>, E>(
 ) -> Result<ImprintContext<'reader, 'a, P, E>, ImprintError<E, P::Error>> {
     let field = imprint.fields().hashed;
     let span = imprint.hashed().span();
+    let HashAlgorithmReading::Identifier(algorithm) = *imprint.algorithm() else {
+        unreachable!("an identity was resolved from a readable identifier");
+    };
     // Complete declared-hash materialization precedes state/provider effects.
     let expected = match imprint.hashed().as_one() {
         Some(bytes) => Expected::Borrowed(bytes),
@@ -580,6 +714,7 @@ fn make_context<'reader, 'a, P: AsnDigest<'a>, E>(
     Ok(ImprintContext {
         provider,
         identity,
+        algorithm,
         reader: parent,
         expected,
         field,

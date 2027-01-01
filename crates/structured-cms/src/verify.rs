@@ -1,7 +1,7 @@
 //! Selected-signer arithmetic and content facts from one complete payload pass.
 
 use crate::binding::{self, BindError, DigestBinding};
-use crate::digest::{DigestBatch, DigestError};
+use crate::digest::{DigestBatch, DigestError, DigestMemo};
 use crate::payload::{PayloadBatch, PayloadError, RawRequest};
 use crate::prepare::{ResolvedBinding, ResolvedSigner};
 use crate::provider::{SignatureAnswer, SignatureMode, SignatureProvider};
@@ -12,7 +12,9 @@ use structured_asn1::memory::{OwnedVec, Work};
 use structured_pkix::path::EffectiveKey;
 
 mod document;
-pub use document::{ContentMode, DocumentBatch, DocumentChecks};
+mod reread;
+pub use document::{ContentDigests, ContentMode, DocumentBatch, DocumentChecks, Receipts};
+pub use reread::{BoundContent, NoContent, Reread, RereadError};
 
 /// Failure to execute, distinct from per-signer arithmetic/content answers.
 #[derive(Debug)]
@@ -142,8 +144,22 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
         field: &'static str,
         at: u64,
     ) -> Result<Self, CheckError<P::Error>> {
+        let none = execution.vector().into_owned();
+        Self::prepare_with(provider, requests, none, execution, field, at)
+    }
+
+    /// Prepares the signers together with digests other checks will need, so
+    /// that one payload pass serves both. Equal identities share one state.
+    pub(crate) fn prepare_with<W: Work>(
+        provider: &'a P,
+        requests: OwnedVec<ResolvedSigner<'a, P>>,
+        others: OwnedVec<P::Identity>,
+        execution: &W,
+        field: &'static str,
+        at: u64,
+    ) -> Result<Self, CheckError<P::Error>> {
         let refusal = |reason| CheckError::Processing(Error::resource(reason, field, at));
-        let mut digest_count = 0;
+        let mut digest_count = others.len();
         let mut raw_count = 0;
         for request in &requests {
             execution.charge_work(1).map_err(refusal)?;
@@ -212,6 +228,13 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
                 })
                 .map_err(refusal)?;
         }
+        // After the signers' own, whose ordinals are already taken.
+        execution
+            .charge_work(core::mem::size_of_val(&*others) as u64)
+            .map_err(refusal)?;
+        for identity in others {
+            identities.try_push(identity).map_err(refusal)?;
+        }
         let digests = DigestBatch::prepare(provider, identities.into_owned(), execution, field, at)
             .map_err(digest_error)?;
         let payload =
@@ -237,25 +260,29 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
         source: &mut S,
         execution: &W,
     ) -> Result<OwnedVec<Checked<'a>>, PassError<S::Error, P::Error>> {
+        Ok(self.run_digests(source, execution)?.0)
+    }
+
+    /// Runs the pass and keeps every completed payload digest.
+    pub(crate) fn run_digests<S: Source, W: Work>(
+        self,
+        source: &mut S,
+        execution: &W,
+    ) -> Result<Outcome<'a, P>, PassError<S::Error, P::Error>> {
         let refusal =
             |reason| StreamError::Processing(Error::resource(reason, self.field, self.at));
         let mut results = execution.vector();
         results
             .try_reserve_exact(self.pending.len())
             .map_err(refusal)?;
-        // With no selected Ready challenges there is no reason to acquire bytes.
-        if self.pending.is_empty() {
-            return Ok(results.into_owned());
+        // With nothing to compute there is no reason to acquire bytes.
+        let completed = if self.payload.is_empty() {
+            self.payload.unread(execution)
+        } else {
+            self.payload.run(source, execution)
         }
-        let completed = self
-            .payload
-            .run(source, execution)
-            .map_err(|error| match error {
-                StreamError::Source(error) => StreamError::Source(error),
-                StreamError::Processing(error) => StreamError::Processing(error),
-                StreamError::Callback(error) => StreamError::Callback(payload_error(error)),
-            })?;
-        finish(
+        .map_err(pass_error)?;
+        let checks = finish(
             self.provider,
             self.pending,
             &completed,
@@ -263,7 +290,8 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
             execution,
             self.field,
             self.at,
-        )
+        )?;
+        Ok((checks, completed.into_digests()))
     }
 
     /// Executes the same selected-signer checks over an asynchronous source.
@@ -274,24 +302,27 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
         source: &mut S,
         execution: &W,
     ) -> Result<OwnedVec<Checked<'a>>, PassError<S::Error, P::Error>> {
+        Ok(self.run_digests_async(source, execution).await?.0)
+    }
+
+    /// [`Self::run_digests`] over an asynchronous source.
+    pub(crate) async fn run_digests_async<S: stream::AsyncSource, W: Work>(
+        self,
+        source: &mut S,
+        execution: &W,
+    ) -> Result<Outcome<'a, P>, PassError<S::Error, P::Error>> {
         let refusal = |cause| StreamError::Processing(Error::resource(cause, self.field, self.at));
         let mut results = execution.vector();
         results
             .try_reserve_exact(self.pending.len())
             .map_err(refusal)?;
-        if self.pending.is_empty() {
-            return Ok(results.into_owned());
+        let completed = if self.payload.is_empty() {
+            self.payload.unread(execution)
+        } else {
+            self.payload.run_async(source, execution).await
         }
-        let completed =
-            self.payload
-                .run_async(source, execution)
-                .await
-                .map_err(|error| match error {
-                    StreamError::Source(error) => StreamError::Source(error),
-                    StreamError::Processing(error) => StreamError::Processing(error),
-                    StreamError::Callback(error) => StreamError::Callback(payload_error(error)),
-                })?;
-        finish(
+        .map_err(pass_error)?;
+        let checks = finish(
             self.provider,
             self.pending,
             &completed,
@@ -299,7 +330,19 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
             execution,
             self.field,
             self.at,
-        )
+        )?;
+        Ok((checks, completed.into_digests()))
+    }
+}
+
+/// Every selected signer's facts, and the payload digests they were read from.
+pub(crate) type Outcome<'a, P> = (OwnedVec<Checked<'a>>, DigestMemo<'a, P>);
+
+fn pass_error<SE, E>(error: crate::payload::PassError<SE, E>) -> PassError<SE, E> {
+    match error {
+        StreamError::Source(error) => StreamError::Source(error),
+        StreamError::Processing(error) => StreamError::Processing(error),
+        StreamError::Callback(error) => StreamError::Callback(payload_error(error)),
     }
 }
 
@@ -476,7 +519,7 @@ fn payload_error<E>(error: PayloadError<E>) -> CheckError<E> {
         PayloadError::Digest(error) => digest_error(error),
     }
 }
-fn bind_error<E>(error: BindError<E>) -> CheckError<E> {
+pub(crate) fn bind_error<E>(error: BindError<E>) -> CheckError<E> {
     match error {
         BindError::Processing(error) => CheckError::Processing(error),
         BindError::Callback(error) => CheckError::Callback(error),

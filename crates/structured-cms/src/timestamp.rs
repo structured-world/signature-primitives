@@ -12,8 +12,8 @@ mod imprint_check;
 pub use imprint_check::{ImprintAgreement, ImprintError};
 mod computed;
 pub use computed::{
-    ComputedInput, ImprintContext, ImprintDigest, ImprintProof, ImprintState, InputFailure,
-    RawInput,
+    CompletedContent, ComputedInput, ContentInputError, ImprintContext, ImprintDigest,
+    ImprintProof, ImprintState, InputFailure, RawInput,
 };
 mod requested;
 pub use requested::{ImprintOperand, RequestAgreement, RequestImprintError, RequestedContentError};

@@ -16,7 +16,7 @@
 
 use crate::attribute::Attribute;
 use crate::digest::DigestError;
-use crate::signed::SignedData;
+use crate::signed::Metadata;
 use crate::signer::{SignerInfo, required};
 use crate::timestamp::Token;
 use crate::{Error, ErrorCode, Result, oid};
@@ -357,7 +357,7 @@ pub type CoverageResult<E> = core::result::Result<Resolution<IndexCoverage>, Dig
 /// identity.
 pub fn check_index<'a, P: AsnDigest<'a>>(
     index: &HashIndex<'_>,
-    message: &SignedData<'_>,
+    message: &Metadata<'_>,
     signer: &SignerInfo<'_>,
     provider: &'a P,
     parent: &Reader<'_>,
@@ -432,7 +432,7 @@ pub fn check_index<'a, P: AsnDigest<'a>>(
 // and the archived signer is one of the root message's own (§5.5.1).
 fn admit<P>(
     index: &HashIndex<'_>,
-    message: &SignedData<'_>,
+    message: &Metadata<'_>,
     signer: &SignerInfo<'_>,
     provider: &P,
     parent: &Reader<'_>,
@@ -455,7 +455,7 @@ fn admit<P>(
 /// Build the exact `ATSHashIndexV3` value for a selected original signer.
 /// The caller supplies the imprint algorithm and its resolved identity.
 pub(crate) fn build_index<'p, P: AsnDigest<'p>>(
-    message: &SignedData<'_>,
+    message: &Metadata<'_>,
     signer: &SignerInfo<'_>,
     provider: &'p P,
     identity: &P::Identity,
@@ -546,7 +546,7 @@ struct Hasher<'p, 'a, P: Digest<'a>> {
 impl<'a, P: Digest<'a>> Hasher<'_, 'a, P> {
     fn entries<W: Work>(
         &self,
-        message: &SignedData<'_>,
+        message: &Metadata<'_>,
         signer: &SignerInfo<'_>,
         work: &W,
     ) -> crate::digest::DigestResult<Entries<P::Output, W>, P::Error> {
@@ -810,14 +810,14 @@ fn compare(
 ///
 /// A `signer` that is not one of `message`'s own signers.
 pub fn imprint_input<'s>(
-    message: &SignedData<'s>,
+    message: &Metadata<'s>,
     signer: &SignerInfo<'s>,
     index: &HashIndex<'s>,
     content_hash: &'s [u8],
 ) -> Result<[&'s [u8]; 4]> {
     message.require_signer(signer, "archiveTimeStampV3")?;
     Ok([
-        message.content().kind_encoding(),
+        message.content_kind_encoding(),
         content_hash,
         signer.signed_fields(),
         index.as_bytes(),

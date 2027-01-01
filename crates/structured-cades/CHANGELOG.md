@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.8](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.35.7...structured-cades-v0.35.8) - 2027-01-01
+
+### Added
+
+- *(ltv)* report disagreeing revocation statements ([#475](https://github.com/structured-world/signature-primitives/pull/475))
+
 ## [0.35.7](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.35.6...structured-cades-v0.35.7) - 2026-12-31
 
 ### Added

@@ -149,14 +149,15 @@ where
     }
     assess_lists(target, &lists, &mut deltas, query, work, &mut statements)?;
     let expiry = target.tbs().validity().not_after();
-    let (status, expiry_evidence) =
-        decide::decide(&statements, query, expiry, subordinate, work).map_err(Error::Resource)?;
+    let (deciders, (status, expiry_evidence)) =
+        decide::join(&statements, query, expiry, subordinate, work).map_err(Error::Resource)?;
     Ok(Assessment {
         path,
         member,
         interval: query.interval,
         now: query.now,
         statements: statements.into_owned(),
+        deciders,
         status,
         expiry_evidence,
     })

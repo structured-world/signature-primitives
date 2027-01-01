@@ -279,6 +279,7 @@ pub struct Assessment<'p, 'a> {
     interval: Interval,
     now: Instant,
     statements: OwnedVec<Statement<'a>>,
+    deciders: decide::Deciders,
     status: Status,
     expiry_evidence: ExpiryEvidence,
 }
@@ -307,6 +308,18 @@ impl<'p, 'a> Assessment<'p, 'a> {
     /// Original findings, addressed by the indices in `Status`.
     pub fn statements(&self) -> &[Statement<'a>] {
         &self.statements
+    }
+
+    /// Indices of the statements that contradict the basis of the status or,
+    /// where they share no revocation reason with it, the statement deciding
+    /// their own reasons. Contradictions stay listed when a revocation decides
+    /// in spite of them. For a conflict the first statement is the basis, so
+    /// the second one is listed. A statement that does not know the status
+    /// and the complete list behind a deciding delta contradict nothing.
+    pub fn disagreeing(&self) -> impl Iterator<Item = usize> + '_ {
+        let basis = self.status.basis();
+        (0..self.statements.len())
+            .filter(move |&index| decide::disagrees(&self.statements, &self.deciders, basis, index))
     }
 }
 
@@ -424,4 +437,22 @@ pub enum Status {
     Uncertain(Uncertainty),
     /// No supplied source states this certificate's status.
     NoEvidence,
+}
+
+impl Status {
+    /// The statement the status rests on; the first one for a conflict.
+    fn basis(self) -> Option<usize> {
+        match self {
+            Self::NotIssued { basis }
+            | Self::NotRevoked { basis, .. }
+            | Self::Revoked { basis, .. }
+            | Self::OnHold { basis }
+            | Self::HeldOrRevoked { basis }
+            | Self::NotFresh { basis }
+            | Self::PartialReasons { basis, .. }
+            | Self::Unknown { basis }
+            | Self::Conflict { first: basis, .. } => Some(basis),
+            Self::Uncertain(_) | Self::NoEvidence => None,
+        }
+    }
 }

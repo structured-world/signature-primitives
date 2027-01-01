@@ -11,14 +11,27 @@ use structured_pkix::{
 
 type Result<T> = core::result::Result<T, MemoryError>;
 
-pub(super) fn decide<E: Work>(
+/// The status of all statements together, with the one deciding each reason.
+pub(super) fn join<E: Work>(
     statements: &[Statement<'_>],
     query: &Query<'_>,
     expiry: Time,
     subordinate: Option<Instant>,
     execution: &E,
-) -> Result<(Status, ExpiryEvidence)> {
+) -> Result<(Deciders, (Status, ExpiryEvidence))> {
     let deciders = deciders(statements, execution)?;
+    let decided = decide(statements, &deciders, query, expiry, subordinate, execution)?;
+    Ok((deciders, decided))
+}
+
+fn decide<E: Work>(
+    statements: &[Statement<'_>],
+    deciders: &Deciders,
+    query: &Query<'_>,
+    expiry: Time,
+    subordinate: Option<Instant>,
+    execution: &E,
+) -> Result<(Status, ExpiryEvidence)> {
     // Nothing is compared with the interval when no source speaks.
     if deciders.iter().all(Option::is_none) {
         return Ok((Status::NoEvidence, ExpiryEvidence::Unestablished));
@@ -40,7 +53,7 @@ pub(super) fn decide<E: Work>(
     }
     // Equally recent sources that say different things about the same reason
     // leave no single answer for it; neither is the reader's to pick.
-    let (conflict, conflicted) = conflicts(statements, &deciders, query, execution)?;
+    let (conflict, conflicted) = conflicts(statements, deciders, query, execution)?;
     // A certificate revoked for one reason is revoked, whatever other
     // reasons say, so the deciders' answers are joined by severity. Not
     // revoked holds only where fresh deciders cover every reason together.
@@ -235,15 +248,15 @@ impl Rank {
 /// through aACompromise (8), the eight `Reasons::ALL` holds.
 const REASONS: usize = 8;
 
+/// The statement deciding each reason, when one speaks for it.
+pub(super) type Deciders = [Option<usize>; REASONS];
+
 /// For each reason, the latest issued statement that speaks for it
 /// (5.2.6.4 step 4, NOTE 4). A list partitioned by reason speaks for its own
 /// reasons only (RFC 5280 6.3.3 (b)(2)(i), (k)), so a newer list for other
 /// reasons does not displace it. An unknown answer decides a reason only
 /// when no source knows its status (RFC 6960 2.2).
-fn deciders<E: Work>(
-    statements: &[Statement<'_>],
-    execution: &E,
-) -> Result<[Option<usize>; REASONS]> {
+fn deciders<E: Work>(statements: &[Statement<'_>], execution: &E) -> Result<Deciders> {
     let mut known = [None::<usize>; REASONS];
     let mut unknown = [None::<usize>; REASONS];
     for (index, statement) in statements.iter().enumerate() {
@@ -308,7 +321,7 @@ fn recency(statement: &Statement<'_>) -> (Time, u8) {
 /// and lose to any that knows.
 fn conflicts<E: Work>(
     statements: &[Statement<'_>],
-    deciders: &[Option<usize>; REASONS],
+    deciders: &Deciders,
     query: &Query<'_>,
     execution: &E,
 ) -> Result<(Option<Status>, [bool; REASONS])> {
@@ -390,6 +403,34 @@ fn persisting(basis: usize, statement: Statement<'_>, query: &Query<'_>) -> Opti
         basis,
         status,
         rank,
+    })
+}
+
+/// Whether the statement at `index` contradicts the basis of the status or,
+/// where they share no reason, the one deciding a reason it speaks for. A
+/// statement that agrees with the basis supports the status, even while it
+/// disputes another reason.
+pub(super) fn disagrees(
+    statements: &[Statement<'_>],
+    deciders: &Deciders,
+    basis: Option<usize>,
+    index: usize,
+) -> bool {
+    let statement = &statements[index];
+    if basis == Some(index) || !statement.knows() {
+        return false;
+    }
+    let differs = |reference: usize| {
+        let reference = &statements[reference];
+        !agree(statement.finding, reference.finding) && !supersedes(reference, statement)
+    };
+    if let Some(basis) = basis
+        && statement.reasons.bits() & statements[basis].reasons.bits() != 0
+    {
+        return differs(basis);
+    }
+    deciders.iter().enumerate().any(|(position, decider)| {
+        decider.is_some_and(|decider| speaks_for(statement, position) && differs(decider))
     })
 }
 

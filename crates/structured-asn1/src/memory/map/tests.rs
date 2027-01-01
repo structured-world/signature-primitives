@@ -262,8 +262,8 @@ impl HashWork for BorrowedKey<'_> {
 
 #[test]
 fn borrowed_lookup_admits_hash_borrow_and_each_collision_before_side_effects() {
-    // Refusal before hashing or during a collision chain must stop before
-    // Borrow/Eq, never expose the synthetic match or retry the query hash.
+    // Admission covers the entire group and its second probe before the
+    // first Borrow/Eq. The query hash must never be retried.
     let calls = BorrowedCounters::default();
     let storage = memory(4096, 100_000);
     let mut map = storage.map();
@@ -284,11 +284,13 @@ fn borrowed_lookup_admits_hash_borrow_and_each_collision_before_side_effects() {
     let hash_cost = 1 + usize::try_from(map.control_work().unwrap()).unwrap();
     let capacity = storage.used();
     let original_work = storage.work_used();
+    let needed = hash_cost + usize::try_from(map.control_work().unwrap()).unwrap() + 8;
     for (work, comparisons, success) in [
         (0, 0, false),
         (hash_cost, 0, false),
-        (hash_cost + 7, 3, false),
-        (hash_cost + 8, 4, true),
+        (hash_cost + 7, 0, false),
+        (needed - 1, 0, false),
+        (needed, 4, true),
     ] {
         calls.reset();
         let current = memory(0, work);
@@ -368,8 +370,8 @@ fn borrowed_lookup_exact_parser_ceiling_is_not_bypassed_by_current_account() {
 
 #[test]
 fn borrowed_mutation_collision_refusal_stops_before_unpaid_borrow_or_erase() {
-    // A synthetic match on refusal must never escape as a mutable
-    // value or erase a colliding key. Reuse the existing paid equality kernel.
+    // Refusing a collision group must not borrow a key, expose a mutable
+    // value or erase a colliding key.
     let calls = BorrowedCounters::default();
     let storage = memory(4096, 100_000);
     let mut map = storage.map();
@@ -390,12 +392,14 @@ fn borrowed_mutation_collision_refusal_stops_before_unpaid_borrow_or_erase() {
     let hash_cost = 1 + usize::try_from(map.control_work().unwrap()).unwrap();
     let capacity = storage.used();
     let producer_work = storage.work_used();
+    let needed = hash_cost + usize::try_from(map.control_work().unwrap()).unwrap() + 8;
     for remove in [false, true] {
         for (work, comparisons, success) in [
             (0, 0, false),
             (hash_cost, 0, false),
-            (hash_cost + 7, 3, false),
-            (hash_cost + 8, 4, true),
+            (hash_cost + 7, 0, false),
+            (needed - 1, 0, false),
+            (needed, 4, true),
         ] {
             calls.reset();
             let current = memory(0, work);
@@ -639,6 +643,95 @@ impl HashWork for Collision<'_> {
     fn hash_work(&self) -> Result<u64, MemoryError> {
         self.metadata.set(self.metadata.get() + 1);
         Ok(1)
+    }
+}
+
+#[test]
+fn collision_refusal_leaves_the_same_budget_for_unequal_key_costs() {
+    // Admission must not spend an arbitrary prefix of an unordered group.
+    #[derive(PartialEq, Eq)]
+    struct Key(u64);
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write_u8(0);
+        }
+    }
+    impl HashWork for Key {
+        fn hash_work(&self) -> Result<u64, MemoryError> {
+            Ok(self.0 + 1)
+        }
+    }
+    let mut map = memory(1 << 20, usize::MAX).map();
+    for id in 0..32 {
+        map.try_insert(Key(id), id).unwrap();
+    }
+    let full = memory(0, usize::MAX);
+    assert_eq!(map.get(&Key(3), &full).unwrap(), Some(&3));
+    let short = memory(0, full.work_used() - 1);
+    assert_eq!(map.get(&Key(3), &short), Err(MemoryError::WorkExceeded));
+    assert_eq!(
+        short.work_used(),
+        4 + usize::try_from(map.control_work().unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn collision_hits_cost_the_same_after_growth() {
+    // Resizing can reorder keys with identical full hashes. No position in
+    // that group may require a larger budget than another for equal-cost keys.
+    let hashes = Cell::new(0);
+    let equals = Cell::new(0);
+    let metadata = Cell::new(0);
+    let key = |id| Collision {
+        id,
+        hashes: &hashes,
+        equals: &equals,
+        metadata: &metadata,
+    };
+    let run = || {
+        let storage = memory(1 << 20, usize::MAX);
+        let mut map = storage.map();
+        for id in 0..32 {
+            map.try_insert(key(id), id).unwrap();
+        }
+        let lookup = 1 + 2 * usize::try_from(map.control_work().unwrap()).unwrap() + 2 * map.len();
+        for id in 0..32 {
+            let exact = memory(0, lookup);
+            assert_eq!(map.get(&key(id), &exact).unwrap(), Some(&id));
+            assert_eq!(exact.work_remaining(), 0);
+            let short = memory(0, lookup - 1);
+            assert_eq!(
+                map.get_mut(&key(id), &short),
+                Err(MemoryError::WorkExceeded)
+            );
+        }
+        let replace = lookup + 2 * size_of::<usize>();
+        let parser = Parser::new(
+            Encoding::Der,
+            Limits {
+                max_work: (replace - 1) as u64,
+                ..Limits::default()
+            },
+            storage.clone(),
+        );
+        let reader = parser.read(&[], 0).unwrap();
+        let mut map = map.with_execution(&reader.execution()).unwrap();
+        assert_eq!(map.try_insert(key(0), 42), Err(MemoryError::WorkExceeded));
+        let mut map = map.into_owned();
+        let before = storage.work_used();
+        assert_eq!(map.try_insert(key(0), 42).unwrap(), Some(0));
+        assert_eq!(storage.work_used() - before, replace);
+        let erase = lookup + 2 * size_of::<super::Entry<Collision<'_>, usize>>() + 2;
+        assert_eq!(
+            map.remove(&key(0), &memory(0, erase - 1)),
+            Err(MemoryError::WorkExceeded)
+        );
+        assert_eq!(map.remove(&key(0), &memory(0, erase)).unwrap(), Some(42));
+        storage.work_used()
+    };
+    let expected = run();
+    for _ in 0..32 {
+        assert_eq!(run(), expected);
     }
 }
 

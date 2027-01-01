@@ -105,9 +105,9 @@ impl HashWork for (crate::Oid<'_>, crate::Oid<'_>) {
 /// control bytes and alignment, not merely the initialized entries. Hashing and
 /// actual collision comparisons are admitted before examining candidate keys.
 ///
-/// Equal operations charge equal work in every table, whatever its random seed:
-/// the engine's short tags may match by chance, but only a key with the same
-/// full hash is compared. Visiting order does depend on the seed, so neither
+/// Short tag matches and bucket order do not affect lookup charges. Each
+/// lookup admits the complete group with the same full hash, even when the
+/// matching key comes first. Visiting order does depend on the seed, so neither
 /// results nor charges may depend on the order of [`OwnedMap::try_iter`] or
 /// [`OwnedMap::try_retain`].
 ///
@@ -466,6 +466,56 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         Ok(self.hasher.hash_one(key))
     }
 
+    /// Growth may reorder even keys whose Hash implementations write
+    /// identical bytes. Admit the whole group at once so that even a refused
+    /// lookup leaves the same budget regardless of bucket order.
+    fn matching_bucket<Q: HashWork + ?Sized>(
+        &self,
+        hash: u64,
+        query: &Q,
+        execution: &impl Work,
+    ) -> Result<Option<usize>, MemoryError>
+    where
+        K: Borrow<Q>,
+    {
+        let mut first = None;
+        let mut collision = false;
+        let mut total = 0u64;
+        for index in self.values.iter_hash_buckets(hash) {
+            let candidate = self.values.get_bucket(index).expect("occupied bucket");
+            if candidate.hash != hash {
+                continue;
+            }
+            if first.is_none() {
+                first = Some((index, candidate));
+            } else {
+                collision = true;
+            }
+            let cost = candidate.key.hash_work()?;
+            total = total
+                .checked_add(query.hash_work()?)
+                .and_then(|sum| sum.checked_add(cost))
+                .ok_or(MemoryError::WorkExceeded)?;
+        }
+        let Some((index, candidate)) = first else {
+            return Ok(None);
+        };
+        if !collision {
+            execution.charge_work(total)?;
+            return Ok((query == candidate.key.borrow()).then_some(index));
+        }
+        // Only a full collision needs another probe. Reuse the query hash
+        // and avoid allocating a list of candidate indices.
+        execution.charge_work(
+            total
+                .checked_add(self.control_work()?)
+                .ok_or(MemoryError::WorkExceeded)?,
+        )?;
+        Ok(self.values.find_bucket_index(hash, |entry| {
+            entry.hash == hash && query == entry.key.borrow()
+        }))
+    }
+
     /// Looks up a key after admitting its complete possible probe work.
     /// The current execution domain pays independently of stored capacity.
     ///
@@ -517,14 +567,10 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key, execution)?;
-        let mut failure = None;
-        let entry = self.values.find(hash, |candidate| {
-            equivalent(execution, hash, key, candidate, &mut failure)
-        });
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
-        Ok(entry.map(|entry| (&entry.key, &entry.value)))
+        Ok(self.matching_bucket(hash, key, execution)?.map(|index| {
+            let entry = self.values.get_bucket(index).expect("matched bucket");
+            (&entry.key, &entry.value)
+        }))
     }
 
     /// Looks up an entry for mutation without exposing table growth.
@@ -555,7 +601,7 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
     /// Uses the same Hash/Eq/`Borrow` and [`HashWork`] requirements as
     /// [`Self::get_key_value_borrowed`]. Current work admits hashing, probes and
     /// each candidate comparison before exposing a mutable value. Refusal is
-    /// `Err`, never absence or a synthetic match. No owned query, second lookup
+    /// `Err`, never absence or a synthetic match. No owned query, second hash
     /// or table/account rebinding is performed.
     pub fn get_mut_borrowed<Q: HashWork + ?Sized>(
         &mut self,
@@ -566,14 +612,13 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key, execution)?;
-        let mut failure = None;
-        let entry = self.values.find_mut(hash, |candidate| {
-            equivalent(execution, hash, key, candidate, &mut failure)
-        });
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
-        Ok(entry.map(|entry| &mut entry.value))
+        Ok(self.matching_bucket(hash, key, execution)?.map(|index| {
+            &mut self
+                .values
+                .get_bucket_mut(index)
+                .expect("matched bucket")
+                .value
+        }))
     }
 
     /// Inserts a value fallibly, or replaces the value for an existing key.
@@ -584,14 +629,8 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
     /// attach it with [`OwnedMap::with_execution`].
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, MemoryError> {
         let hash = self.hash_key(&key, &self.execution)?;
-        let mut failure = None;
-        let entry = self.values.find_mut(hash, |candidate| {
-            equivalent(&self.execution, hash, &key, candidate, &mut failure)
-        });
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
-        if let Some(entry) = entry {
+        if let Some(index) = self.matching_bucket(hash, &key, &self.execution)? {
+            let entry = self.values.get_bucket_mut(index).expect("matched bucket");
             let moves = (core::mem::size_of::<V>() as u64)
                 .checked_mul(2)
                 .ok_or(MemoryError::WorkExceeded)?;
@@ -687,14 +726,7 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key, execution)?;
-        let mut failure = None;
-        let entry = self.values.find_entry(hash, |candidate| {
-            equivalent(execution, hash, key, candidate, &mut failure)
-        });
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
-        let Ok(entry) = entry else {
+        let Some(index) = self.matching_bucket(hash, key, execution)? else {
             return Ok(None);
         };
         // Erase examines the adjacent control groups; returning the entry
@@ -704,37 +736,10 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
             .and_then(|work| work.checked_add(2))
             .ok_or(MemoryError::WorkExceeded)?;
         execution.charge_work(work)?;
+        let Ok(entry) = self.values.get_bucket_entry(index) else {
+            unreachable!("the matching bucket is still occupied");
+        };
         let (removed, _) = entry.remove();
         Ok(Some(removed.value))
     }
-}
-
-/// A synthetic match stops hashbrown immediately on exhaustion. The caller
-/// checks failure before exposing or mutating the matched entry, so no false
-/// equality escapes and no expensive comparison runs after a refusal. A chance
-/// tag match ends at the stored hash: charging for it would make the price of
-/// an operation depend on the table's seed.
-fn equivalent<K: HashWork + Borrow<Q>, V, Q: HashWork + ?Sized, W: Work>(
-    memory: &W,
-    hash: u64,
-    query: &Q,
-    candidate: &Entry<K, V>,
-    failure: &mut Option<MemoryError>,
-) -> bool {
-    if candidate.hash != hash {
-        return false;
-    }
-    let cost = query.hash_work().and_then(|query| {
-        candidate.key.hash_work().and_then(|candidate| {
-            query
-                .checked_add(candidate)
-                .ok_or(MemoryError::WorkExceeded)
-        })
-    });
-    let admitted = cost.and_then(|cost| memory.charge_work(cost));
-    if let Err(reason) = admitted {
-        *failure = Some(reason);
-        return true;
-    }
-    query == candidate.key.borrow()
 }

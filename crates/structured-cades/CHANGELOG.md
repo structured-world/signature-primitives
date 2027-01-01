@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.35.9...structured-cades-v0.36.0) - 2027-01-01
+
+### Added
+
+- *(ltv)* [**breaking**] identify modern signature variants ([#484](https://github.com/structured-world/signature-primitives/pull/484))
+- *(ltv)* [**breaking**] bind revocation evidence to paths ([#483](https://github.com/structured-world/signature-primitives/pull/483))
+
 ## [0.35.9](https://github.com/structured-world/signature-primitives/compare/structured-cades-v0.35.8...structured-cades-v0.35.9) - 2027-01-01
 
 ### Fixed

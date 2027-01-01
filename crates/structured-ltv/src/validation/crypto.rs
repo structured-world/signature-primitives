@@ -19,6 +19,8 @@ pub enum Hash {
     Sha384,
     /// SHA-512.
     Sha512,
+    /// SHA3-224 (RFC 9231 §2.1.5), distinct from SHA-224.
+    Sha3_224,
     /// SHA3-256.
     Sha3_256,
     /// SHA3-384.
@@ -46,8 +48,34 @@ pub enum Family {
     Ecdsa,
     /// Pure Ed25519 (RFC 8032), with its intrinsic SHA-512.
     Ed25519,
+    /// Ed25519ctx (RFC 8032 §5.1), with context domain separation.
+    Ed25519Ctx,
+    /// Ed25519ph (RFC 8032 §5.1), including its SHA-512 prehash.
+    Ed25519Ph,
     /// Pure Ed448 (RFC 8032) with empty context and intrinsic SHAKE256.
     Ed448,
+    /// Pure Ed448 (RFC 8032 §5.2) with a nonempty context.
+    Ed448Ctx,
+    /// Ed448ph (RFC 8032 §5.2), including its SHAKE256 prehash.
+    Ed448Ph,
+    /// Pure ML-DSA-44 (RFC 9881 §2).
+    MlDsa44,
+    /// Pure ML-DSA-65 (RFC 9881 §2).
+    MlDsa65,
+    /// Pure ML-DSA-87 (RFC 9881 §2).
+    MlDsa87,
+    /// Pure SLH-DSA-SHA2-128s (RFC 9909 §3).
+    SlhDsaSha2_128s,
+    /// Pure SLH-DSA-SHA2-128f (RFC 9909 §3).
+    SlhDsaSha2_128f,
+    /// Pure SLH-DSA-SHA2-192s (RFC 9909 §3).
+    SlhDsaSha2_192s,
+    /// Pure SLH-DSA-SHA2-192f (RFC 9909 §3).
+    SlhDsaSha2_192f,
+    /// Pure SLH-DSA-SHA2-256s (RFC 9909 §3).
+    SlhDsaSha2_256s,
+    /// Pure SLH-DSA-SHA2-256f (RFC 9909 §3).
+    SlhDsaSha2_256f,
     /// One the caller could identify but no variant above names.
     Other,
 }
@@ -83,8 +111,9 @@ pub struct Bits {
 /// Either is absent where the object does not use one separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Material {
-    /// The separately selected hash, if any. Leave this unset for pure
-    /// Ed25519 and Ed448; their intrinsic hash is part of the scheme identity.
+    /// The separately selected hash, if any. Leave this unset for the fixed
+    /// `EdDSA`, ML-DSA and SLH-DSA variants. Their intrinsic hashes, including
+    /// the prehash fixed by an `EdDSA` variant, belong to the scheme identity.
     pub hash: Option<Hash>,
     /// The scheme the signature value was made with.
     pub scheme: Option<Scheme>,

@@ -108,6 +108,100 @@ fn the_default_policy_rejects_unlisted_signature_suites() {
     }
 }
 
+// A caller can authorize a fixed algorithm independently of its siblings.
+// Neither the variant nor its intrinsic hash grants an implicit policy rule.
+#[test]
+fn fixed_variants_require_the_exact_policy_identity() {
+    let variants = [
+        Family::Ed25519,
+        Family::Ed25519Ctx,
+        Family::Ed25519Ph,
+        Family::Ed448,
+        Family::Ed448Ctx,
+        Family::Ed448Ph,
+        Family::MlDsa44,
+        Family::MlDsa65,
+        Family::MlDsa87,
+        Family::SlhDsaSha2_128s,
+        Family::SlhDsaSha2_128f,
+        Family::SlhDsaSha2_192s,
+        Family::SlhDsaSha2_192f,
+        Family::SlhDsaSha2_256s,
+        Family::SlhDsaSha2_256f,
+    ];
+    let now = day_of(2026, 10, 23);
+    let cutoff = day_of(2027, 1, 1);
+    for permitted in variants {
+        let rules = [SchemeRule {
+            family: permitted,
+            min_bits: 0,
+            min_subgroup_bits: 0,
+            until: Some(cutoff),
+        }];
+        let constraints = Constraints {
+            hashes: &[],
+            schemes: &rules,
+            suites: &[],
+            rsa_exponent_bits: None,
+        };
+        for family in variants {
+            let material = Material {
+                hash: None,
+                ..rsa(family, 0)
+            };
+            assert_eq!(
+                constraints.assess(material, now, None).is_ok(),
+                family == permitted
+            );
+            assert_eq!(
+                holds(material, now),
+                matches!(family, Family::Ed25519 | Family::Ed448)
+            );
+            let failure = constraints.assess(material, cutoff, None).unwrap_err();
+            assert_eq!(failure.until, (family == permitted).then_some(cutoff));
+        }
+    }
+}
+
+// Equal output width does not confer the SHA-224 rule or suite on SHA3-224.
+#[test]
+fn sha3_224_needs_its_own_hash_and_suite_rules() {
+    let now = day_of(2026, 10, 23);
+    let mut material = rsa(Family::RsaPss, 3072);
+    material.hash = Some(Hash::Sha3_224);
+    assert!(!holds(material, now));
+    let hashes = [HashRule {
+        hash: Hash::Sha3_224,
+        until: None,
+    }];
+    let constraints = Constraints {
+        hashes: &hashes,
+        ..ETSI_TS_119_312_V2_1_1
+    };
+    assert!(matches!(
+        constraints
+            .assess(material, now, None)
+            .unwrap_err()
+            .mechanism,
+        crate::validation::Mechanism::Suite {
+            hash: Hash::Sha3_224,
+            ..
+        }
+    ));
+    let suites = [SuiteRule {
+        family: Family::RsaPss,
+        key_bits: None,
+        hashes: &[Hash::Sha3_224],
+    }];
+    let constraints = Constraints {
+        suites: &suites,
+        ..constraints
+    };
+    assert!(constraints.assess(material, now, None).is_ok());
+    material.hash = Some(Hash::Sha224);
+    assert!(constraints.assess(material, now, None).is_err());
+}
+
 /// A table oracle for every represented hash/family pair at the current
 /// policy date, preventing another accidental Cartesian-product acceptance.
 #[test]
@@ -118,7 +212,20 @@ fn the_default_suite_matrix_matches_table_4() {
         Family::Dsa,
         Family::Ecdsa,
         Family::Ed25519,
+        Family::Ed25519Ctx,
+        Family::Ed25519Ph,
         Family::Ed448,
+        Family::Ed448Ctx,
+        Family::Ed448Ph,
+        Family::MlDsa44,
+        Family::MlDsa65,
+        Family::MlDsa87,
+        Family::SlhDsaSha2_128s,
+        Family::SlhDsaSha2_128f,
+        Family::SlhDsaSha2_192s,
+        Family::SlhDsaSha2_192f,
+        Family::SlhDsaSha2_256s,
+        Family::SlhDsaSha2_256f,
         Family::Other,
     ] {
         for hash in [
@@ -128,6 +235,7 @@ fn the_default_suite_matrix_matches_table_4() {
             Hash::Sha256,
             Hash::Sha384,
             Hash::Sha512,
+            Hash::Sha3_224,
             Hash::Sha3_256,
             Hash::Sha3_384,
             Hash::Sha3_512,
@@ -150,7 +258,22 @@ fn the_default_suite_matrix_matches_table_4() {
                         | Hash::Sha3_512
                 ),
                 Family::Ecdsa => matches!(hash, Hash::Sha256 | Hash::Sha3_256),
-                Family::Ed25519 | Family::Ed448 | Family::Other => false,
+                Family::Ed25519
+                | Family::Ed25519Ctx
+                | Family::Ed25519Ph
+                | Family::Ed448
+                | Family::Ed448Ctx
+                | Family::Ed448Ph
+                | Family::MlDsa44
+                | Family::MlDsa65
+                | Family::MlDsa87
+                | Family::SlhDsaSha2_128s
+                | Family::SlhDsaSha2_128f
+                | Family::SlhDsaSha2_192s
+                | Family::SlhDsaSha2_192f
+                | Family::SlhDsaSha2_256s
+                | Family::SlhDsaSha2_256f
+                | Family::Other => false,
             };
             let mut material = rsa(family, if family == Family::Ecdsa { 256 } else { 3072 });
             material.hash = Some(hash);

@@ -290,6 +290,46 @@ impl<'a, S: RangeSource> Message<'a, S> {
         })
     }
 
+    /// The whole original `encapContentInfo`, content and framing included.
+    ///
+    /// Historical archive time-stamps cover these octets as they were written,
+    /// so BER lengths and end-of-contents octets are part of them.
+    #[must_use]
+    pub fn encapsulated(&self) -> Original<'a, S> {
+        self.original(self.encapsulated.span)
+    }
+
+    /// The whole original `ContentInfo` the source holds.
+    #[must_use]
+    pub fn document(&self) -> Original<'a, S> {
+        self.original(Span {
+            start: 0,
+            length: self.stamp.length,
+        })
+    }
+
+    fn original(&self, span: Span) -> Original<'a, S> {
+        Original {
+            source: self.source,
+            parser: self.parser,
+            stamp: self.stamp,
+            span,
+            page: self.page,
+        }
+    }
+
+    /// Whether [`Self::metadata`] of this very message gave `metadata`.
+    ///
+    /// Equal octets of another message do not count. `signerInfos` is always
+    /// written and borrows the held run, so its address names the message.
+    #[must_use]
+    pub fn produced(&self, metadata: &Metadata<'_>) -> bool {
+        self.rest
+            .as_bytes()
+            .as_ptr_range()
+            .contains(&metadata.signer_set_element().as_bytes().as_ptr())
+    }
+
     fn open<'m>(&'m self, held: &'m Fragment, field: &'static str) -> crate::Result<Reader<'m>> {
         held.reader(self.parser)
             .map_err(|error| crate::Error::encoding(error, field))
@@ -377,6 +417,56 @@ impl<S: RangeSource> AsyncSource for Payload<'_, S> {
             return Err(Error::Source(InputError::Contract { range: span }));
         }
         frames.window().check(span).map_err(refused)
+    }
+}
+
+/// One original range of the message, replayed octet for octet.
+///
+/// Every pass is made under the stamp of [`Message::read`], so a source that
+/// has changed since, or ends early, fails the pass.
+pub struct Original<'a, S: RangeSource> {
+    source: &'a S,
+    parser: &'a Parser,
+    stamp: Stamp<S::Document, S::Generation>,
+    span: Span,
+    page: NonZeroUsize,
+}
+
+impl<S: RangeSource> Original<'_, S> {
+    /// Acquires in reads of at most `page` octets instead of the page the
+    /// message was read with. One page is held during a pass.
+    #[must_use]
+    pub fn paged(self, page: NonZeroUsize) -> Self {
+        Self { page, ..self }
+    }
+
+    /// Where the range lies in the source.
+    #[must_use]
+    pub fn span(&self) -> Span {
+        self.span
+    }
+}
+
+impl<S: RangeSource> AsyncSource for Original<'_, S> {
+    type Error = Error<S::Error>;
+
+    async fn stream<'q, W: Work + 'q, R: Receiver + 'q>(
+        &'q mut self,
+        receiver: &'q mut R,
+        execution: &'q W,
+    ) -> Result<(), Self::Error> {
+        let refused = |error| Error::acquisition(error, ENVELOPE);
+        let work = execution.execution_for(self.parser);
+        let span = self.span;
+        let mut window =
+            Window::paged(self.source, self.stamp, span, work, self.page).map_err(refused)?;
+        let mut offset = span.start;
+        while offset < span.end() {
+            let chunk = window.chunk_at(offset, span.end()).await.map_err(refused)?;
+            receiver.write(chunk).map_err(Error::Receiver)?;
+            offset += chunk.len() as u64;
+        }
+        window.check(span).map_err(refused)
     }
 }
 

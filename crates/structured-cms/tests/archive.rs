@@ -247,7 +247,8 @@ fn coverage_measured(fixture: &Fixture, encoded_index: &[u8], work: usize) -> (C
         .unwrap();
     let before = account.work_used();
     let provider = Provider::default();
-    let result = check_index(&index, &message, &message.signers()[0], &provider, &query);
+    let signer = &message.signers()[0];
+    let result = check_index(&index, message.metadata(), signer, &provider, &query);
     // A completed check hashes each original element exactly once, however
     // many entries name it; an unresolved algorithm hashes nothing.
     match &result {
@@ -452,7 +453,8 @@ fn a_foreign_reader_is_refused_before_hashing() {
     let foreign = Parser::ber(memory(1_000_000));
     let other = foreign.read(&[], 0).unwrap();
     let provider = Provider::default();
-    match check_index(&index, &message, &message.signers()[0], &provider, &other) {
+    let signer = &message.signers()[0];
+    match check_index(&index, message.metadata(), signer, &provider, &other) {
         Err(DigestError::Processing(error)) => assert_eq!(
             error.code(),
             ErrorCode::Pkix(structured_pkix::ErrorCode::ForeignReader)
@@ -479,10 +481,10 @@ fn the_signer_must_belong_to_the_checked_message() {
     let signer = &message.signers()[0];
     for (other, code) in [
         (
-            &elsewhere,
+            elsewhere.metadata(),
             ErrorCode::Pkix(structured_pkix::ErrorCode::ForeignReader),
         ),
-        (&copy, ErrorCode::InvalidLocation),
+        (copy.metadata(), ErrorCode::InvalidLocation),
     ] {
         let provider = Provider::default();
         match check_index(&index, other, signer, &provider, &query) {
@@ -498,7 +500,7 @@ fn the_signer_must_belong_to_the_checked_message() {
             ErrorCode::InvalidLocation
         );
     }
-    assert!(imprint_input(&message, signer, &index, &[]).is_ok());
+    assert!(imprint_input(message.metadata(), signer, &index, &[]).is_ok());
 }
 
 #[test]
@@ -519,18 +521,17 @@ fn every_entry_is_judged_by_the_provider_comparison() {
     let index = read_index(&parser, &encoded).unwrap();
     let query = parser.read(&[], 0).unwrap();
     let signer = &message.signers()[0];
+    let message = message.metadata();
 
     let provider = Provider::default();
-    assert!(
-        supported(check_index(&index, &message, signer, &provider, &query).unwrap()).is_valid()
-    );
+    assert!(supported(check_index(&index, message, signer, &provider, &query).unwrap()).is_valid());
     assert_eq!(provider.comparisons.get(), 7);
 
     let denying = Provider {
         deny: true,
         ..Provider::default()
     };
-    let coverage = supported(check_index(&index, &message, signer, &denying, &query).unwrap());
+    let coverage = supported(check_index(&index, message, signer, &denying, &query).unwrap());
     assert_eq!(coverage.unmatched().len(), 7);
     assert_eq!(coverage.certificates(), &[false, false]);
 
@@ -539,7 +540,7 @@ fn every_entry_is_judged_by_the_provider_comparison() {
         ..Provider::default()
     };
     assert!(matches!(
-        check_index(&index, &message, signer, &refusing, &query),
+        check_index(&index, message, signer, &refusing, &query),
         Err(DigestError::Callback(MemoryError::WorkExceeded))
     ));
 }
@@ -557,7 +558,8 @@ fn every_unsigned_attribute_scanned_is_paid_for() {
         let query = parser.read(&[], 0).unwrap();
         let before = account.work_used();
         let provider = Provider::default();
-        check_index(&index, &message, &message.signers()[0], &provider, &query).unwrap();
+        let signer = &message.signers()[0];
+        check_index(&index, message.metadata(), signer, &provider, &query).unwrap();
         account.work_used() - before
     };
     let plain = used(&Fixture::new());
@@ -579,16 +581,17 @@ fn an_entry_after_every_hash_still_reaches_the_provider() {
     let after = read_index(&parser, &encoded).unwrap();
     let query = parser.read(&[], 0).unwrap();
     let signer = &message.signers()[0];
+    let message = message.metadata();
     let refusing = Provider {
         refuse: true,
         ..Provider::default()
     };
     assert!(matches!(
-        check_index(&after, &message, signer, &refusing, &query),
+        check_index(&after, message, signer, &refusing, &query),
         Err(DigestError::Callback(MemoryError::WorkExceeded))
     ));
     let provider = Provider::default();
-    let coverage = supported(check_index(&after, &message, signer, &provider, &query).unwrap());
+    let coverage = supported(check_index(&after, message, signer, &provider, &query).unwrap());
     assert_eq!(coverage.unmatched().len(), 1);
     assert_eq!(provider.comparisons.get(), 1);
 }
@@ -639,7 +642,8 @@ fn a_zero_sized_provider_is_refused_before_hashing() {
     let encoded = index(SHA256_OID, [&fixture.certificate_hashes(), &[], &[]]);
     let index = read_index(&parser, &encoded).unwrap();
     let query = parser.read(&[], 0).unwrap();
-    match check_index(&index, &message, &message.signers()[0], &Unit, &query) {
+    let signer = &message.signers()[0];
+    match check_index(&index, message.metadata(), signer, &Unit, &query) {
         Err(DigestError::Processing(error)) => {
             assert_eq!(error.code(), ErrorCode::ProviderMismatch);
         }
@@ -731,7 +735,7 @@ fn the_imprint_input_is_the_four_original_ranges_in_order() {
     let index_parser = Parser::der(account.clone());
     let index = read_index(&index_parser, &encoded).unwrap();
     let content = sha256(&[b"content"]);
-    let input = imprint_input(&message, signer, &index, &content).unwrap();
+    let input = imprint_input(message.metadata(), signer, &index, &content).unwrap();
     assert_eq!(input[0], tlv(6, oid::DATA.as_bytes()).as_slice());
     assert_eq!(input[1], content.as_slice());
     assert_eq!(input[2], fixture.signer_fields.as_slice());

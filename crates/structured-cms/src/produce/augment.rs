@@ -82,7 +82,7 @@ impl<'m, 'a> Augmentation<'m, 'a> {
         certs.try_reserve_exact(count).map_err(failure)?;
         for choice in self.message.certificate_choices() {
             certs
-                .try_push((choice.bytes(self.message), false))
+                .try_push((choice.bytes(self.message.metadata()), false))
                 .map_err(failure)?;
         }
         for cert in material.certificates {

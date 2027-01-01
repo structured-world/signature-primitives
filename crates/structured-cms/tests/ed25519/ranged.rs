@@ -10,7 +10,7 @@ use structured_asn1::range::{InputError, RangeSource, ReadError, Stamp};
 use structured_asn1::source::Snapshot;
 use structured_cms::signed::Metadata;
 use structured_cms::signed::ranged::{Error, Message};
-use structured_cms::stream::{AsyncSource, Receiver, Refused};
+use structured_cms::stream::{AsyncSource, Receiver, Refused, StreamError};
 use structured_cms::{ContentInfo, SignedData};
 
 const KEY: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
@@ -678,6 +678,448 @@ fn five_hundred_mebibytes_stay_in_the_source() {
     let payload = message.payload().unwrap();
     assert_eq!(payload.len(), SIZE);
     assert_eq!(payload.span().end(), start + SIZE);
+}
+
+fn oracle() -> Oracle {
+    Oracle {
+        key: SigningKey::from_bytes(&hex(KEY)).verifying_key(),
+        digest_resolutions: Cell::new(0),
+        digest_starts: Cell::new(0),
+        raw_starts: Cell::new(0),
+        raw_finishes: Cell::new(0),
+    }
+}
+
+/// The first signer, ready under the key of the first certificate.
+fn first_signer<'a>(
+    provider: &'a Oracle,
+    metadata: &'a Metadata<'a>,
+    parent: &Reader<'a>,
+) -> Result<OwnedVec<prepare::ResolvedSigner<'a, Oracle>>, bool> {
+    let prepare::Preparation::Ready(ready) = prepare::resolve(
+        provider,
+        &metadata.signers()[0],
+        EffectiveKey::standing(metadata.certificates()[0].tbs().public_key()),
+        parent,
+        binding::Scope::Content(metadata.content_kind()),
+    )
+    .map_err(|_| false)?
+    else {
+        return Err(true);
+    };
+    let mut requests = parent.execution().vector();
+    requests.try_push(ready).map_err(|_| false)?;
+    Ok(requests.into_owned())
+}
+
+fn facts(checks: &verify::DocumentChecks<'_>) -> Vec<(bool, Option<SignatureAnswer>)> {
+    checks
+        .checks()
+        .iter()
+        .map(|one| {
+            (
+                matches!(one.content(), verify::ContentAgreement::Matches),
+                one.signature(),
+            )
+        })
+        .collect()
+}
+
+fn joined(message: &SignedData<'_>) -> Vec<u8> {
+    let pieces = message.content().content().unwrap().pieces();
+    pieces
+        .iter()
+        .flat_map(|piece| piece.as_bytes().to_vec())
+        .collect()
+}
+
+#[test]
+fn one_pass_over_a_ranged_document_gives_the_resident_facts_and_digests() {
+    // Signers and every later content check share one reading of the content.
+    // A changed octet has to give the same negative facts either way.
+    for (attached, indefinite, damaged) in [
+        (Attached::Primitive, false, false),
+        (Attached::Primitive, true, true),
+        (Attached::Nested, false, true),
+        (Attached::Nested, true, false),
+    ] {
+        let Fixture {
+            mut bytes,
+            encoding,
+        } = fixture(attached, indefinite);
+        let parser = Parser::new(encoding, Limits::default(), memory());
+        if damaged {
+            let resident = SignedData::read(&parser, &bytes, 0).unwrap();
+            let last = resident.content().content().unwrap().pieces().last();
+            let at = usize::try_from(last.unwrap().span().end() - 1).unwrap();
+            drop(resident);
+            bytes[at] ^= 1;
+        }
+        let resident = SignedData::read(&parser, &bytes, 0).unwrap();
+        let file = File {
+            most: 50,
+            ..File::new(&bytes)
+        };
+        let message = finish(Message::read(&file, &parser)).unwrap();
+        let metadata = message.metadata().unwrap();
+        let parent = message.reader().unwrap();
+        let (here, there) = (oracle(), oracle());
+
+        let batch = verify::DocumentBatch::prepare(
+            &here,
+            resident.metadata(),
+            first_signer(&here, resident.metadata(), &parent).unwrap(),
+            &[Algorithm::Sha512],
+            verify::ContentMode::Carried,
+            &parent,
+        )
+        .unwrap();
+        let (expected, _) = batch.run_carried(&resident).unwrap();
+        let batch = verify::DocumentBatch::prepare(
+            &there,
+            &metadata,
+            first_signer(&there, &metadata, &parent).unwrap(),
+            &[Algorithm::Sha512, Algorithm::Sha256],
+            verify::ContentMode::Carried,
+            &parent,
+        )
+        .unwrap();
+        let (checks, digests) = finish(batch.run_ranged(&message)).unwrap();
+
+        let signature = (!damaged).then_some(SignatureAnswer::Valid);
+        assert_eq!(facts(&checks), [(!damaged, signature)]);
+        assert_eq!(facts(&checks), facts(&expected));
+        assert_eq!(here.digest_starts.get(), there.digest_starts.get());
+
+        let work = parent.execution();
+        let found = digests
+            .find(&metadata, &there, Algorithm::Sha512, &work)
+            .unwrap()
+            .unwrap();
+        let content: [u8; 64] = Sha512::digest(joined(&resident)).into();
+        assert_eq!(found.finished().output(), &content);
+        // Not computed is not a mismatch.
+        assert!(
+            digests
+                .find(&metadata, &there, Algorithm::Sha256, &work)
+                .unwrap()
+                .is_none()
+        );
+        // Equal octets in another reading, or an equal provider, are foreign.
+        let again = message.metadata().unwrap();
+        for (metadata, provider, code) in [
+            (&again, &there, structured_cms::ErrorCode::InvalidLocation),
+            (
+                &metadata,
+                &here,
+                structured_cms::ErrorCode::ProviderMismatch,
+            ),
+        ] {
+            let Err(verify::CheckError::Processing(error)) =
+                digests.find(metadata, provider, Algorithm::Sha512, &work)
+            else {
+                panic!("a foreign receipt answers nothing")
+            };
+            assert_eq!(error.code(), code);
+        }
+    }
+}
+
+#[test]
+fn a_digest_nobody_asked_for_is_missing_and_reads_nothing() {
+    // With no signer and no digest wanted there is no reason to read.
+    let Fixture { bytes, encoding } = fixture(Attached::Nested, true);
+    let parser = Parser::new(encoding, Limits::default(), memory());
+    let file = File::new(&bytes);
+    let message = finish(Message::read(&file, &parser)).unwrap();
+    let metadata = message.metadata().unwrap();
+    let parent = message.reader().unwrap();
+    let provider = oracle();
+    let before = file.reads.get();
+    let batch = verify::DocumentBatch::prepare(
+        &provider,
+        &metadata,
+        parent.execution().vector().into_owned(),
+        &[],
+        verify::ContentMode::Carried,
+        &parent,
+    )
+    .unwrap();
+    let (checks, digests) = finish(batch.run_ranged(&message)).unwrap();
+    assert!(checks.checks().is_empty());
+    assert_eq!(file.reads.get(), before);
+    assert!(
+        digests
+            .find(&metadata, &provider, Algorithm::Sha512, &parent.execution())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn content_of_another_message_is_refused_before_it_is_read() {
+    // The same file read twice gives two messages. Neither stands in for the
+    // other, and a resident reading does not stand in for a ranged one.
+    let Fixture { bytes, encoding } = fixture(Attached::Primitive, false);
+    let parser = Parser::new(encoding, Limits::default(), memory());
+    let resident = SignedData::read(&parser, &bytes, 0).unwrap();
+    let file = File::new(&bytes);
+    let message = finish(Message::read(&file, &parser)).unwrap();
+    let other = finish(Message::read(&file, &parser)).unwrap();
+    let metadata = message.metadata().unwrap();
+    let parent = message.reader().unwrap();
+    let provider = oracle();
+    let before = file.reads.get();
+    let prepare = |mode| {
+        verify::DocumentBatch::prepare(
+            &provider,
+            &metadata,
+            first_signer(&provider, &metadata, &parent).unwrap(),
+            &[],
+            mode,
+            &parent,
+        )
+    };
+    let carried = || prepare(verify::ContentMode::Carried).unwrap();
+    assert!(matches!(
+        finish(carried().run_ranged(&other)),
+        Err(StreamError::Processing(error))
+            if error.code() == structured_cms::ErrorCode::InvalidLocation
+    ));
+    assert!(carried().run_carried(&resident).is_err());
+    assert!(carried().run_detached(&mut [&b"other"[..]]).is_err());
+    assert!(prepare(verify::ContentMode::Detached).is_err());
+    assert_eq!(file.reads.get(), before);
+}
+
+#[test]
+fn detached_content_is_checked_from_either_kind_of_source() {
+    // The content of the attached twin is what the detached message signed.
+    // Other octets are a completed negative fact, not a failure.
+    let twin = fixture(Attached::Nested, true);
+    let Fixture { bytes, encoding } = fixture(Attached::Absent, true);
+    let parser = Parser::new(encoding, Limits::default(), memory());
+    let twin_file = File::new(&twin.bytes);
+    let twin_message = finish(Message::read(&twin_file, &parser)).unwrap();
+    let content = joined(&SignedData::read(&parser, &twin.bytes, 0).unwrap());
+    let file = File::new(&bytes);
+    let message = finish(Message::read(&file, &parser)).unwrap();
+    let metadata = message.metadata().unwrap();
+    let parent = message.reader().unwrap();
+    let provider = oracle();
+    let prepare = || {
+        verify::DocumentBatch::prepare(
+            &provider,
+            &metadata,
+            first_signer(&provider, &metadata, &parent).unwrap(),
+            &[],
+            verify::ContentMode::Detached,
+            &parent,
+        )
+        .unwrap()
+    };
+    let valid = [(true, Some(SignatureAnswer::Valid))];
+    let (checks, _) = prepare().run_detached(&mut [&content[..]]).unwrap();
+    assert_eq!(facts(&checks), valid);
+    let mut payload = twin_message.payload().unwrap();
+    let (checks, _) = finish(prepare().run_detached_async(&mut payload)).unwrap();
+    assert_eq!(facts(&checks), valid);
+    let (checks, _) = prepare().run_detached(&mut [&content[1..]]).unwrap();
+    assert_eq!(facts(&checks), [(false, None)]);
+    assert!(finish(prepare().run_ranged(&message)).is_err());
+}
+
+#[test]
+fn a_later_pass_over_detached_content_is_held_to_the_first_one() {
+    // A historical recipe hashes the octets again. Anything but the octets the
+    // signers were checked with is a changed source, never a recipe result.
+    use structured_cms::stream::Source;
+    use verify::{BoundContent, RereadError};
+
+    let twin = fixture(Attached::Primitive, false);
+    let Fixture { bytes, encoding } = fixture(Attached::Absent, false);
+    let parser = Parser::new(encoding, Limits::default(), memory());
+    let content = joined(&SignedData::read(&parser, &twin.bytes, 0).unwrap());
+    let message = SignedData::read(&parser, &bytes, 0).unwrap();
+    let again = SignedData::read(&parser, &bytes, 0).unwrap();
+    let parent = parser.read(&[], 0).unwrap();
+    let provider = oracle();
+    let prepare = |requests| {
+        verify::DocumentBatch::prepare(
+            &provider,
+            message.metadata(),
+            requests,
+            &[],
+            verify::ContentMode::Detached,
+            &parent,
+        )
+        .unwrap()
+    };
+    let signer = first_signer(&provider, message.metadata(), &parent).unwrap();
+    let (_, digests) = prepare(signer).run_detached(&mut [&content[..]]).unwrap();
+    let work = parent.execution();
+
+    let mut changed = content.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    for (octets, same) in [
+        (&content[..], true),
+        (&changed[..], false),
+        (&content[1..], false),
+        (&[][..], false),
+    ] {
+        let (first, rest) = octets.split_at(octets.len() / 2);
+        let mut source = [first, rest];
+        let mut pass = digests.reread(&mut source).unwrap();
+        pass.require(message.metadata()).unwrap();
+        assert_eq!(
+            pass.require(again.metadata()).unwrap_err().code(),
+            structured_cms::ErrorCode::InvalidLocation
+        );
+        let mut output = Bytes(Vec::new());
+        let result = Source::stream(&mut pass, &mut output, &work);
+        assert_eq!(output.0, octets);
+        match result {
+            Ok(()) => assert!(same),
+            Err(RereadError::Changed) => assert!(!same),
+            Err(other) => panic!("the source is sound: {other:?}"),
+        }
+    }
+
+    // The same binding holds for a source that suspends and can fail.
+    let file = File {
+        most: 7,
+        ..File::new(&twin.bytes)
+    };
+    let held = finish(Message::read(&file, &parser)).unwrap();
+    let mut payload = held.payload().unwrap();
+    let mut output = Bytes(Vec::new());
+    finish(AsyncSource::stream(
+        &mut digests.reread(&mut payload).unwrap(),
+        &mut output,
+        &work,
+    ))
+    .unwrap();
+    assert_eq!(output.0, content);
+    file.generation.set(2);
+    assert!(matches!(
+        finish(AsyncSource::stream(
+            &mut digests.reread(&mut payload).unwrap(),
+            &mut Bytes(Vec::new()),
+            &work,
+        )),
+        Err(RereadError::Source(Error::Source(
+            InputError::Changed { .. }
+        )))
+    ));
+
+    // A first pass that hashed nothing cannot vouch for a later one.
+    let nobody = parent.execution().vector().into_owned();
+    let (_, none) = prepare(nobody).run_detached(&mut [&content[..]]).unwrap();
+    assert!(none.reread(&mut [&content[..]]).is_none());
+}
+
+#[test]
+fn an_unfinished_content_pass_leaves_no_receipt() {
+    // A changed file, any exhausted budget and a dropped future all end
+    // without signer facts and without digests.
+    let Fixture { bytes, encoding } = fixture(Attached::Nested, true);
+    let run = |account: &Memory, change: bool, polls: Option<usize>| {
+        let parser = Parser::new(encoding, Limits::default(), account.clone());
+        let file = File {
+            most: 16,
+            ..File::new(&bytes)
+        };
+        let Ok(message) = finish(Message::read(&file, &parser)) else {
+            return false;
+        };
+        let (Ok(metadata), Ok(parent)) = (message.metadata(), message.reader()) else {
+            return false;
+        };
+        let provider = oracle();
+        let Ok(requests) = first_signer(&provider, &metadata, &parent) else {
+            return false;
+        };
+        let Ok(batch) = verify::DocumentBatch::prepare(
+            &provider,
+            &metadata,
+            requests,
+            &[Algorithm::Sha512],
+            verify::ContentMode::Carried,
+            &parent,
+        ) else {
+            return false;
+        };
+        if change {
+            file.generation.set(2);
+        }
+        let mut future = pin!(batch.run_ranged(&message));
+        if let Some(polls) = polls {
+            let mut context = Context::from_waker(Waker::noop());
+            for _ in 0..polls {
+                assert!(future.as_mut().poll(&mut context).is_pending());
+            }
+            return false;
+        }
+        match finish(future) {
+            Ok((checks, _)) => {
+                assert_eq!(facts(&checks), [(true, Some(SignatureAnswer::Valid))]);
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    let account = memory();
+    assert!(run(&account, false, None));
+    assert!(!run(&account, true, None));
+    for polls in 1..4 {
+        assert!(!run(&account, false, Some(polls)));
+    }
+    assert_eq!(account.used(), 0);
+    let mut complete = [0; 2];
+    for step in 0..400 {
+        for (index, (capacity, work)) in [(step * 64, 1 << 30), (1 << 20, step * 1024)]
+            .into_iter()
+            .enumerate()
+        {
+            let account = Memory::new(Arc::new(MemoryAccount::new(capacity, work)));
+            complete[index] += usize::from(run(&account, false, None));
+            assert_eq!(account.used(), 0);
+        }
+    }
+    assert!(complete.iter().all(|&count| count > 0 && count < 400));
+}
+
+#[test]
+fn original_ranges_replay_the_framing_as_it_was_written() {
+    // Historical imprints and evidence records cover BER lengths and
+    // end-of-contents octets, which a re-encoding would lose.
+    for Fixture { bytes, encoding } in fixtures() {
+        let parser = Parser::new(encoding, Limits::default(), memory());
+        let resident = SignedData::read(&parser, &bytes, 0).unwrap();
+        let file = File {
+            most: 9,
+            ..File::new(&bytes)
+        };
+        let message = finish(Message::read(&file, &parser)).unwrap();
+        for (mut original, expected) in [
+            (message.encapsulated(), resident.encap_content_encoding()),
+            (message.document(), &bytes[..]),
+        ] {
+            assert_eq!(original.span().length, expected.len() as u64);
+            let mut output = Bytes(Vec::new());
+            finish(original.stream(&mut output, &memory())).unwrap();
+            assert_eq!(output.0, expected);
+        }
+        file.generation.set(2);
+        assert!(matches!(
+            finish(
+                message
+                    .encapsulated()
+                    .stream(&mut Bytes(Vec::new()), &memory())
+            ),
+            Err(Error::Source(InputError::Changed { .. }))
+        ));
+    }
 }
 
 #[test]

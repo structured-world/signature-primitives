@@ -38,7 +38,7 @@ pub enum DigestError<E> {
     Unstreamable,
 }
 
-fn started<S, E>(start: Result<Resolution<S>, E>) -> Result<S, DigestError<E>> {
+pub(crate) fn started<S, E>(start: Result<Resolution<S>, E>) -> Result<S, DigestError<E>> {
     match start.map_err(DigestError::Callback)? {
         Resolution::Supported(state) => Ok(state),
         Resolution::Unsupported | Resolution::Malformed => Err(DigestError::Unstreamable),
@@ -527,7 +527,7 @@ fn run_single<'a, P: Digest<'a>, S: Source, W: Work>(
     finish_single(provider, identity, state, execution).map_err(StreamError::Callback)
 }
 
-fn finish_single<'a, P: Digest<'a>, W: Work>(
+pub(crate) fn finish_single<'a, P: Digest<'a>, W: Work>(
     provider: &'a P,
     identity: &P::Identity,
     state: P::State,
@@ -583,6 +583,14 @@ impl<'a, P: Digest<'a>> DigestMemo<'a, P> {
             identity,
             output,
         }))
+    }
+
+    pub(crate) fn provider(&self) -> &'a P {
+        self.provider
+    }
+
+    pub(crate) fn first(&self) -> Option<&DigestOutput<'a, P>> {
+        self.outputs.first()
     }
 
     /// Number of unique finalized outputs.

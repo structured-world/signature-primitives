@@ -231,7 +231,7 @@ impl<'m, 'a> Augmentation<'m, 'a> {
             return Err(StampError::Input);
         }
         let index = archive::build_index(
-            message,
+            message.metadata(),
             signer,
             provider,
             hash.identity(),

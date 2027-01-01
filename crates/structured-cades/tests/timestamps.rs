@@ -509,17 +509,6 @@ fn actual_signature_timestamp_and_complete_bt_cannot_use_wrong_input_or_unknown_
         };
         let mut requests = work.vector();
         requests.try_push(plan).unwrap();
-        let (checks, digests) = DocumentBatch::prepare(
-            &oracle,
-            message.metadata(),
-            requests.into_owned(),
-            &[Algorithm::Sha256],
-            ContentMode::Carried,
-            &parent,
-        )
-        .unwrap()
-        .run_carried(&message)
-        .unwrap();
         let document = Document::new(&message, &parent).unwrap();
         let level = match mode {
             3 | 14 | 16 => Level::LongTerm,
@@ -528,6 +517,30 @@ fn actual_signature_timestamp_and_complete_bt_cannot_use_wrong_input_or_unknown_
         };
         let started = std::time::Instant::now();
         let prepared = Preparation::read(&document, selected, level, &parent).unwrap();
+        // Only a content timestamp and ATSv3 hash the content. Signature,
+        // reference and earlier archive timestamps, and a record over the whole
+        // message, ask for nothing; mode 8 has both askers and one answer.
+        let asked = prepared.content_digests(&parent).unwrap();
+        assert_eq!(
+            &asked[..],
+            if matches!(mode, 4 | 6..=8 | 15 | 17) {
+                &[Algorithm::Sha256][..]
+            } else {
+                &[]
+            },
+            "mode {mode}"
+        );
+        let (checks, digests) = DocumentBatch::prepare(
+            &oracle,
+            message.metadata(),
+            requests.into_owned(),
+            &asked,
+            ContentMode::Carried,
+            &parent,
+        )
+        .unwrap()
+        .run_carried(&message)
+        .unwrap();
         assert_eq!(
             prepared.all_format_requirements_met(),
             !matches!(mode, 5 | 7 | 9 | 10),

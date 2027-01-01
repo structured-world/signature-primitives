@@ -14,6 +14,7 @@ use structured_ltv::baseline::ArchiveCensus;
 use structured_ltv::timestamp::{Purpose, RequiredToken, TimestampRequirements, TimestampScope};
 
 const FIELD: &str = "cades";
+mod content;
 pub(crate) mod encoding;
 pub(crate) mod proofs;
 pub(crate) mod tokens;

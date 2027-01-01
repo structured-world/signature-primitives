@@ -7,10 +7,11 @@ use structured_cms::{
 };
 use structured_pkix::algorithm::digest::Algorithm;
 
-/// SHA-256 over the carried content, or over `detached` when it is given.
+/// `algorithms` over the carried content, or over `detached` when it is given.
 pub fn digests<'a>(
     provider: &'a Oracle,
     message: &'a SignedData<'a>,
+    algorithms: &[Algorithm],
     parent: &Reader<'a>,
     detached: Option<&[u8]>,
 ) -> ContentDigests<'a, Oracle> {
@@ -18,7 +19,7 @@ pub fn digests<'a>(
         provider,
         message.metadata(),
         parent.execution().vector().into_owned(),
-        &[Algorithm::Sha256],
+        algorithms,
         if detached.is_some() {
             ContentMode::Detached
         } else {

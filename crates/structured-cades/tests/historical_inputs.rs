@@ -30,6 +30,7 @@ use structured_cms::{
     timestamp::ImprintAgreement,
     verify::NoContent,
 };
+use structured_pkix::algorithm::digest::Algorithm;
 use support::{Oracle, attribute, certificate, memory, message, signer, tlv};
 
 const ARCHIVE_V1: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 9, 16, 2, 27];
@@ -357,8 +358,13 @@ fn v2_both_framings_share_one_detached_payload_pass() {
                 passes: &passes,
             };
             let first_pass = Oracle::new();
-            let content =
-                content_fixture::digests(&first_pass, &original, &operation, Some(b"payload"));
+            let content = content_fixture::digests(
+                &first_pass,
+                &original,
+                &[Algorithm::Sha256],
+                &operation,
+                Some(b"payload"),
+            );
             let mut source = content.reread(&mut source).unwrap();
             let mut input = HistoricalInput::project(
                 &prepared,
@@ -661,7 +667,10 @@ fn legacy_token_cannot_enter_the_modern_archive_dispatcher() {
             reference: Some(interval.to_instant()),
             policy_accuracy: None,
         };
-        let digests = content_fixture::digests(&oracle, &message, &operation, None);
+        // An earlier archive form reads the original encoding itself.
+        assert!(prepared.content_digests(&operation).unwrap().is_empty());
+        let digests =
+            content_fixture::digests(&oracle, &message, &[Algorithm::Sha256], &operation, None);
         let starts = oracle.starts.get();
         let result = timestamp::with_token(&prepared, ordinal, &operation, |context| {
             context.check_archive(&oracle, &path, &operation, &time, &digests, |_, _| {

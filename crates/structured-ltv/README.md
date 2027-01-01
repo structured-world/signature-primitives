@@ -84,6 +84,10 @@ under the query that performs it; retained facts are never prepaid work.
   Supply a single authenticated publication with original service histories,
   certificate-specific path or direct identity comparisons and issuer
   evidence. A failed authentication must remain a failure outside this input.
+  State in `List::territories` the country codes for which you run the
+  procedure. Clause 4.3.4 names the EU Member States, GB and UK; the crate
+  ships no membership list, and a publication of any other territory ends with
+  `Failure::Country`.
   `CertificateFacts::read` extracts subscriber claims under the original and
   current budgets. `services` retains all matching entries and their applicable
   states. `determine` uses the final `Lookup` and compares the complete purpose

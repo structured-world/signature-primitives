@@ -588,6 +588,7 @@ fn trusted_lists(memory: &Memory) {
     }];
     let list = List {
         country: "EL",
+        territories: &["EL"],
         entries: &entries,
     };
     measure("trusted-list/services", 4096, || {

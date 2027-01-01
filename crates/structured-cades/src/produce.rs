@@ -76,6 +76,9 @@ pub enum Error {
     Cms(structured_cms::Error),
     /// An original/current work limit was exhausted.
     Resource(structured_asn1::memory::MemoryError),
+    /// The message was read from a source that kept its content, and writing
+    /// the extended envelope needs the original octets.
+    ContentNotResident,
     /// The selected signer has unresolved mandatory format findings.
     Format,
     /// First establish a signature timestamp for the selected signer.
@@ -88,9 +91,13 @@ pub enum Error {
 impl<'m, 'd> Extension<'m, 'd> {
     /// Select the signer already inspected at the current level.
     pub fn new(prepared: &Preparation<'m, 'd>, parent: &'m Reader<'d>) -> Result<Self, Error> {
+        // The output is the whole envelope written again, content included.
+        let message = prepared
+            .document()
+            .resident()
+            .ok_or(Error::ContentNotResident)?;
         let target =
-            produce::Augmentation::new(prepared.document().message(), prepared.signer(), parent)
-                .map_err(Error::Cms)?;
+            produce::Augmentation::new(message, prepared.signer(), parent).map_err(Error::Cms)?;
         if !prepared.all_format_requirements_met() {
             return Err(Error::Format);
         }

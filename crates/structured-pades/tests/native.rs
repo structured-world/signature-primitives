@@ -410,10 +410,11 @@ fn each_approval_root_keeps_its_own_revision_and_timestamp_coverage() {
         .unwrap() else {
             panic!("the later approval requires its own real path")
         };
-        let mathematical = support::ready(prepared.verify(
+        let (mathematical, _) = support::ready(prepared.verify(
             &document,
             &oracle,
             signer_path.members().last().unwrap().key(),
+            &[],
             &parent,
         ))
         .unwrap();
@@ -736,10 +737,11 @@ fn vri_timestamp_hashes_signature_content_not_the_complete_cms_or_vri_name() {
         else {
             panic!("actual original VRI root path")
         };
-        let mathematical = support::ready(prepared.verify(
+        let (mathematical, _) = support::ready(prepared.verify(
             &document,
             &oracle,
             signer_path.members().last().unwrap().key(),
+            &[],
             &parent,
         ))
         .unwrap();
@@ -972,10 +974,11 @@ fn actual_pdf_range_and_signer_binding_do_not_require_forbidden_cms_signing_time
         else {
             panic!("native original certificate path must validate")
         };
-        let mathematical = support::ready(prepared.verify(
+        let (mathematical, _) = support::ready(prepared.verify(
             &document,
             &oracle,
             path.members().last().unwrap().key(),
+            &[],
             &parent,
         ))
         .unwrap();
@@ -1264,10 +1267,11 @@ fn check_levels(
     else {
         panic!("actual original root path")
     };
-    let mathematical = support::ready(prepared.verify(
+    let (mathematical, _) = support::ready(prepared.verify(
         &document,
         &oracle,
         path.members().last().unwrap().key(),
+        &[],
         &parent,
     ))
     .unwrap();

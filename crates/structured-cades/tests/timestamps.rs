@@ -24,6 +24,7 @@ use structured_ltv::{
     timestamp::TimestampPathBinding,
 };
 use structured_pkix::{
+    algorithm::digest::Algorithm,
     path::{self, Anchor, Interval, ValidationBounds, ValidationContext},
     temporal::LeapTable,
 };
@@ -195,9 +196,13 @@ fn archive_token(
     let element = reader.next_element().unwrap().unwrap();
     let parsed = structured_cms::archive::HashIndex::read(&reader, &element).unwrap();
     let hash = Sha256::digest(b"sample");
-    let ranges =
-        structured_cms::archive::imprint_input(&message, &message.signers()[0], &parsed, &hash)
-            .unwrap();
+    let ranges = structured_cms::archive::imprint_input(
+        message.metadata(),
+        &message.signers()[0],
+        &parsed,
+        &hash,
+    )
+    .unwrap();
     let mut input = Vec::new();
     for range in ranges {
         input.extend(range);
@@ -504,15 +509,16 @@ fn actual_signature_timestamp_and_complete_bt_cannot_use_wrong_input_or_unknown_
         };
         let mut requests = work.vector();
         requests.try_push(plan).unwrap();
-        let checks = DocumentBatch::prepare(
+        let (checks, digests) = DocumentBatch::prepare(
             &oracle,
-            &message,
+            message.metadata(),
             requests.into_owned(),
+            &[Algorithm::Sha256],
             ContentMode::Carried,
             &parent,
         )
         .unwrap()
-        .run_carried()
+        .run_carried(&message)
         .unwrap();
         let document = Document::new(&message, &parent).unwrap();
         let level = match mode {
@@ -619,7 +625,7 @@ fn actual_signature_timestamp_and_complete_bt_cannot_use_wrong_input_or_unknown_
                 .position(|entry| entry.purpose() == structured_ltv::timestamp::Purpose::Archive)
                 .unwrap();
             let result = pool.with_token(ordinal, &parent, |selected| {
-                selected.check_archive_carried(&oracle, &tsa_path, &parent, &time, |_, _| {
+                selected.check_archive(&oracle, &tsa_path, &parent, &time, &digests, |_, _| {
                     Ok::<_, Infallible>(true)
                 })
             });
@@ -772,9 +778,14 @@ fn actual_signature_timestamp_and_complete_bt_cannot_use_wrong_input_or_unknown_
                 .unwrap();
             Some(
                 pool.with_token(ordinal, &parent, |selected| {
-                    selected.check_content(&oracle, &tsa_path, &parent, &time, |_, _| {
-                        Ok::<_, Infallible>(true)
-                    })
+                    selected.check_content(
+                        &oracle,
+                        &tsa_path,
+                        &parent,
+                        &time,
+                        Some(&digests),
+                        |_, _| Ok::<_, Infallible>(true),
+                    )
                 })
                 .unwrap(),
             )
@@ -788,7 +799,7 @@ fn actual_signature_timestamp_and_complete_bt_cannot_use_wrong_input_or_unknown_
                 .position(|entry| entry.purpose() == structured_ltv::timestamp::Purpose::Archive)
                 .unwrap();
             let result = pool.with_token(ordinal, &parent, |selected| {
-                selected.check_archive_carried(&oracle, &tsa_path, &parent, &time, |_, _| {
+                selected.check_archive(&oracle, &tsa_path, &parent, &time, &digests, |_, _| {
                     Ok::<_, Infallible>(true)
                 })
             });
@@ -938,7 +949,7 @@ fn actual_signature_timestamp_and_complete_bt_cannot_use_wrong_input_or_unknown_
                     .into_iter()
                     .collect();
                 let mut input = structured_cades::timestamp::historical::HistoricalInput::<
-                    structured_cades::timestamp::NoDetached,
+                    structured_cms::verify::NoContent,
                 >::project(
                     &prepared,
                     ordinal,

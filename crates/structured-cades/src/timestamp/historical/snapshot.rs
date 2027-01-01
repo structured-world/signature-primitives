@@ -40,8 +40,15 @@ impl OriginalSnapshot<'_, '_, '_> {
         {
             return Err(SelectionError::PriorNotPreserved);
         }
-        let current = prepared.document().message();
-        let prior = self.prepared.document().message();
+        let current = prepared
+            .document()
+            .require_resident(prepared.document().message().content_span().start)
+            .map_err(SelectionError::Processing)?;
+        let prior = self
+            .prepared
+            .document()
+            .require_resident(self.owner.span().start)
+            .map_err(SelectionError::PriorProcessing)?;
         if !equal(
             current.encap_content_encoding(),
             prior.encap_content_encoding(),

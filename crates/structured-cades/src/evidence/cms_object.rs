@@ -242,17 +242,10 @@ impl<'d> CmsObject<'_, 'd> {
         let work = operation.execution();
         let mut ranges = work.vector();
         let message = view.prepared.document().message();
-        let mut fields = message.fields_source().reader_in(&work)?;
-        while let Some(element) = fields
-            .next_element()
-            .map_err(|cause| Error::encoding(cause, FIELD))?
-        {
-            if element.span() != message.signer_set_element().span() {
-                ranges
-                    .try_push(element.span())
-                    .map_err(|cause| Error::resource(cause, FIELD, element.span().start))?;
-            }
-        }
+        let fields = message.fields_before_signers();
+        ranges
+            .try_push(fields)
+            .map_err(|cause| Error::resource(cause, FIELD, fields.start))?;
         let first = message
             .signers()
             .first()
@@ -337,7 +330,10 @@ impl<'a, 'd> View<'a, '_, 'd> {
         operation: &Reader<'d>,
     ) -> Result<CmsObject<'a, 'd>> {
         let required = self.entry.required;
-        let message = self.prepared.document().message();
+        let message = self
+            .prepared
+            .document()
+            .require_resident(required.property.span().start)?;
         message.require_session(operation, FIELD)?;
         operation
             .charge(12)

@@ -1,8 +1,6 @@
 //! Original `ATSv3` input/index composition over the existing CMS archive core.
 
-use super::{
-    CheckError, CheckTime, Checked, Context, InputError, ProfileFailure, ProfileSource, tsp,
-};
+use super::{CheckError, CheckTime, Checked, Context, ProfileFailure, ProfileSource, tsp};
 use crate::{
     Cades, Error, ISSUER,
     prepare::Preparation,
@@ -16,13 +14,11 @@ use structured_asn1::{
     memory::{Execution, OwnedVec, Work},
 };
 use structured_cms::{
-    Octets,
     archive::{self, HashIndex, IndexCoverage},
-    digest::{DigestBatch, DigestError, PassError},
-};
-use structured_cms::{
+    digest::DigestError,
     provider::SignatureProvider,
     stream::{Receiver, Refused, Source},
+    verify::ContentDigests,
 };
 use structured_ltv::{
     material::Coverage,
@@ -30,20 +26,9 @@ use structured_ltv::{
 };
 use structured_ltv::{pki::CheckedPath, timestamp::Purpose};
 
-/// No detached source exists for a carried-content operation. This
-/// uninhabited type cannot supply a fabricated empty-input fallback.
-#[derive(Debug)]
-pub enum NoDetached {}
-impl Source for NoDetached {
-    type Error = core::convert::Infallible;
-    fn stream<W: Work>(&mut self, _: &mut impl Receiver, _: &W) -> Result<(), Self::Error> {
-        match *self {}
-    }
-}
-
 /// Actual `ATSv3` preflight/content refusal, distinct from absent proof.
 #[derive(Debug)]
-pub enum ArchiveError<SE, PE> {
+pub enum ArchiveError<PE> {
     /// Original source/schema/encoding/resource refusal.
     Processing(Error),
     /// Original archive-index digest/refusal/output-contract cause.
@@ -61,10 +46,8 @@ pub enum ArchiveError<SE, PE> {
     UnmatchedIndex,
     /// The index and timestamp imprint do not use the same digest mechanism.
     AlgorithmMismatch,
-    /// Original content pass failed without a complete digest.
-    Content(PassError<SE, PE>),
-    /// Private prepared mapping did not produce its sole completed request.
-    MissingDigest,
+    /// The completed content digests could not answer for the imprint.
+    Content(tsp::ContentInputError<PE>),
 }
 
 /// Sticky original range delivery, with no document buffering or second pass.
@@ -78,24 +61,6 @@ pub enum ArchiveStreamError {
     MissingDigest,
     /// The original archive range helper refused source membership.
     Source(structured_cms::Error),
-}
-
-enum Content<'s, 'd, S> {
-    Carried(&'s Octets<'d>),
-    Detached(&'s mut S),
-}
-impl<S: Source> Source for Content<'_, '_, S> {
-    type Error = InputError<S::Error>;
-    fn stream<W: Work>(
-        &mut self,
-        receiver: &mut impl Receiver,
-        work: &W,
-    ) -> Result<(), Self::Error> {
-        match self {
-            Self::Carried(source) => source.stream(receiver, work).map_err(InputError::Carried),
-            Self::Detached(source) => source.stream(receiver, work).map_err(InputError::Detached),
-        }
-    }
 }
 
 /// Independently checked archive token, exact original index coverage and its
@@ -231,112 +196,46 @@ impl Source for Input<'_, '_, '_> {
 /// Full original archive check including its preflight, with original source
 /// map preservation for failures from the carried `TSTInfo` profile callback.
 #[derive(Debug)]
-pub enum ArchiveCheckError<SE, PE, RE> {
+pub enum ArchiveCheckError<PE, RE> {
     /// Original index/source failure before common timestamp processing.
-    Before(ArchiveError<SE, PE>),
+    Before(ArchiveError<PE>),
     /// Original timestamp/profile/source/provider failure and its source maps.
-    Timestamp(CheckError<ArchiveStreamError, PE, RE, ArchiveError<SE, PE>>),
+    Timestamp(CheckError<ArchiveStreamError, PE, RE, ArchiveError<PE>>),
 }
 
 impl<'m, 'd> Context<'_, 'm, 'd> {
-    /// Checks `ATSv3` against ORIGINAL attached eContent. The imprint input
-    /// contains its content digest, never a copied/normalized whole document.
-    /// This delegates index matching and range construction to the existing
-    /// CMS archive kernel (EN319122-1 §§5.5.2–5.5.3).
+    /// Checks `ATSv3` with the content digest the one pass over the document
+    /// content completed. The imprint input holds that digest and never the
+    /// content itself (EN 319 122-1 §5.5.3), so nothing is read here, whether
+    /// the content is attached, detached or left in its source.
+    ///
+    /// # Errors
+    /// Digests of another message or provider instance are refused before the
+    /// provider runs. An algorithm the pass was not asked for is a missing
+    /// digest, not a mismatch.
     #[expect(
         clippy::result_large_err,
         reason = "index refusal and the original mapped token cause are returned without allocating on an already exhausted account"
     )]
-    pub fn check_archive_carried<'a, 'p, P, PE, RE>(
+    pub fn check_archive<'a, 'p, P, PE, RE>(
         &'a self,
         provider: &'a P,
         path: &'p CheckedPath<'d>,
         certificate_parent: &Reader<'d>,
         time: &CheckTime<'_, 'd>,
+        content: &ContentDigests<'_, P>,
         recognizes: impl FnMut(&tsp::TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
-    ) -> Result<
-        ArchiveChecked<'m, 'd, 'p>,
-        ArchiveCheckError<InputError<core::convert::Infallible>, PE, RE>,
-    >
-    where
-        P: for<'scope> SignatureProvider<'scope, Error = PE>,
-    {
-        let source = self
-            .prepared
-            .document()
-            .message()
-            .content()
-            .content()
-            .ok_or_else(|| {
-                ArchiveCheckError::Before(ArchiveError::Processing(Error::Foreign {
-                    at: self.entry.property().span().start,
-                }))
-            })?;
-        self.archive(
-            provider,
-            path,
-            certificate_parent,
-            time,
-            &mut Content::<NoDetached>::Carried(source),
-            recognizes,
-        )
-    }
-
-    /// Checks the explicit detached input only when original eContent is
-    /// absent. The common source driver preserves incomplete/refused EOF;
-    /// detached acquisition is never a substitute for a carried document.
-    #[expect(
-        clippy::result_large_err,
-        reason = "detached acquisition and nested archive token failures keep their distinct original provenance without boxing"
-    )]
-    pub fn check_archive_detached<'a, 'p, P, S: Source, PE, RE>(
-        &'a self,
-        provider: &'a P,
-        path: &'p CheckedPath<'d>,
-        certificate_parent: &Reader<'d>,
-        time: &CheckTime<'_, 'd>,
-        detached: &mut S,
-        recognizes: impl FnMut(&tsp::TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
-    ) -> Result<ArchiveChecked<'m, 'd, 'p>, ArchiveCheckError<InputError<S::Error>, PE, RE>>
-    where
-        P: for<'scope> SignatureProvider<'scope, Error = PE>,
-    {
-        if !self.prepared.document().message().content().is_detached() {
-            return Err(ArchiveCheckError::Before(ArchiveError::Processing(
-                Error::Foreign {
-                    at: self.entry.property().span().start,
-                },
-            )));
-        }
-        self.archive(
-            provider,
-            path,
-            certificate_parent,
-            time,
-            &mut Content::Detached(detached),
-            recognizes,
-        )
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "one archive transaction propagates owned source maps and opaque source/provider causes without a refusal-time allocation"
-    )]
-    fn archive<'a, 'p, P, S: Source, PE, RE>(
-        &'a self,
-        provider: &'a P,
-        path: &'p CheckedPath<'d>,
-        certificate_parent: &Reader<'d>,
-        time: &CheckTime<'_, 'd>,
-        original: &mut S,
-        recognizes: impl FnMut(&tsp::TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
-    ) -> Result<ArchiveChecked<'m, 'd, 'p>, ArchiveCheckError<S::Error, PE, RE>>
+    ) -> Result<ArchiveChecked<'m, 'd, 'p>, ArchiveCheckError<PE, RE>>
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
     {
         let before = ArchiveCheckError::Before;
         let processing = |cause| before(ArchiveError::Processing(cause));
         self.require_archive().map_err(processing)?;
+        let message = self.prepared.document().message();
+        content
+            .require(message, provider)
+            .map_err(|cause| processing(Error::Cms(cause)))?;
         let index = HashIndex::of_token(self.token, self.reader)
             .map_err(|cause| processing(Error::Cms(cause)))?;
         let coverage = self.matched_index(&index, provider).map_err(before)?;
@@ -376,43 +275,31 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
                         }
                     }
                     let work = input.reader.execution();
-                    let identity = match structured_pkix::algorithm::digest::resolve(
-                        provider, algorithm, &work,
-                    )
-                    .map_err(|cause| failure(ArchiveError::Processing(Error::Pkix(cause))))?
-                    {
-                        Resolution::Supported(value) => value,
-                        Resolution::Unsupported => return Err(failure(ArchiveError::Unsupported)),
-                        Resolution::Malformed => {
-                            return Err(failure(ArchiveError::MalformedAlgorithm));
-                        }
-                    };
-                    let mut identities = work.vector();
-                    identities.try_push(identity).map_err(|cause| {
-                        failure(ArchiveError::Processing(Error::resource(
-                            cause,
-                            "cades.archive",
-                            input.info.imprint().span().start,
-                        )))
-                    })?;
-                    let batch = DigestBatch::prepare(
-                        provider,
-                        identities.into_owned(),
-                        &work,
-                        "cades.archive.content",
-                        self.entry.property().span().start,
-                    )
-                    .map_err(|cause| failure(ArchiveError::Digest(cause)))?;
-                    let memo = batch
-                        .run(original, &work)
-                        .map_err(|cause| failure(ArchiveError::Content(cause)))?;
-                    let digest = memo
-                        .for_request(0, &work)
-                        .map_err(|cause| failure(ArchiveError::Digest(cause)))?
-                        .ok_or_else(|| failure(ArchiveError::MissingDigest))?;
-                    // P::Output may borrow the scoped information source. Retain only
-                    // the finished hash bytes across that HRTB boundary; never retain
-                    // a view of the temporary joined TSTInfo, state, or identity.
+                    let algorithm =
+                        match structured_pkix::algorithm::digest::algorithm(algorithm, &work)
+                            .map_err(|cause| {
+                                failure(ArchiveError::Processing(Error::Pkix(cause)))
+                            })? {
+                            Resolution::Supported(value) => value,
+                            Resolution::Unsupported => {
+                                return Err(failure(ArchiveError::Unsupported));
+                            }
+                            Resolution::Malformed => {
+                                return Err(failure(ArchiveError::MalformedAlgorithm));
+                            }
+                        };
+                    let digest = content
+                        .find(message, provider, algorithm, &work)
+                        .map_err(|cause| {
+                            failure(ArchiveError::Content(tsp::ContentInputError::Check(cause)))
+                        })?
+                        .ok_or_else(|| {
+                            failure(ArchiveError::Content(
+                                tsp::ContentInputError::MissingDigest(algorithm),
+                            ))
+                        })?;
+                    // The imprint is computed after this callback, which cannot
+                    // hand out a borrow of the receipt: carry the bytes over.
                     let mut retained = work.vector();
                     retained
                         .try_extend_from_slice(digest.as_bytes())
@@ -436,11 +323,11 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
         })
     }
 
-    fn matched_index<'a, P, SE, PE>(
+    fn matched_index<'a, P, PE>(
         &'a self,
         index: &HashIndex<'d>,
         provider: &'a P,
-    ) -> Result<IndexCoverage, ArchiveError<SE, PE>>
+    ) -> Result<IndexCoverage, ArchiveError<PE>>
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
     {

@@ -119,7 +119,10 @@ impl<'o, 's, W: Work, Q: Work> Output<'o, 's, W, Q> {
         if edition != Edition::Rfc3126 {
             self.parts
                 .try_push(Part::Current(
-                    prepared.document().message().encap_content_encoding(),
+                    prepared
+                        .document()
+                        .require_resident(self.at.span().start)?
+                        .encap_content_encoding(),
                 ))
                 .map_err(refusal)?;
         }

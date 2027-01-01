@@ -20,6 +20,7 @@ use structured_cms::{
     provider::SignatureProvider,
     stream::{Receiver, Source},
     timestamp::TokenExtension,
+    verify::{BoundContent, NoContent},
 };
 use structured_ltv::pki::CheckedPath;
 use structured_pkix::temporal::{Instant, LeapTable};
@@ -294,7 +295,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
             authorities,
             utc,
             reference,
-            &mut [Object::<timestamp::NoDetached>::Cms(&mut source)],
+            &mut [Object::<NoContent>::Cms(&mut source)],
             Membership::Object,
             recognizes,
             historical,
@@ -346,7 +347,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
             authorities,
             utc,
             reference,
-            &mut [Object::<timestamp::NoDetached>::Cms(&mut source)],
+            &mut [Object::<NoContent>::Cms(&mut source)],
             Membership::Object,
             recognizes,
             historical,
@@ -377,7 +378,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
         A: Authorities<'d>,
-        S: Source,
+        S: Source + BoundContent,
         'd: 'path,
     {
         if self.required().kind != Kind::EvidenceRecordExternal {
@@ -385,6 +386,9 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
                 at: self.required().property.span().start,
             }));
         }
+        detached
+            .require(self.prepared.document().message())
+            .map_err(|cause| CheckError::Selection(Error::Cms(cause)))?;
         let mut source = self
             .cms_object(envelope, operation)
             .map_err(CheckError::Selection)?;
@@ -431,7 +435,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
         A: Authorities<'d>,
-        S: Source,
+        S: Source + BoundContent,
         'd: 'path,
     {
         if self.required().kind != Kind::EvidenceRecordExternal {
@@ -439,6 +443,9 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
                 at: self.required().property.span().start,
             }));
         }
+        detached
+            .require(self.prepared.document().message())
+            .map_err(|cause| CheckError::Selection(Error::Cms(cause)))?;
         let mut source = self
             .cms_object_snapshot(envelope, snapshot, operation)
             .map_err(CheckError::Snapshot)?;

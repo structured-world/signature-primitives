@@ -1,14 +1,25 @@
 //! The eight format-selected sources; callers never supply component hashes.
-use super::{Eight, InputError, Tree, batch, derived_result};
-use crate::{Error, evidence::View, preservation::Kind, source::Node, timestamp::ContentInput};
+use super::{CheckError, Eight, InputError, Part, Tree, batch, derived_result};
+use crate::{
+    Error,
+    evidence::View,
+    preservation::Kind,
+    source::Node,
+    timestamp::{self, Pieces},
+};
 use core::cmp::Ordering;
 use structured_asn1::{
-    Element, Reader, Span,
+    Element, Reader,
     memory::{OwnedVec, Work},
 };
 use structured_cms::{
     digest::{DigestBatch, DigestMemo},
-    stream::{Source, StreamError},
+    octets::Piece,
+    provider::SignatureProvider,
+    signer::FieldsSource,
+    stream::StreamError,
+    timestamp::ContentInputError,
+    verify::ContentDigests,
 };
 use structured_pkix::{
     algorithm::digest::{Algorithm, AsnDigest},
@@ -17,16 +28,36 @@ use structured_pkix::{
 
 const FIELD: &str = "cades.longTermValidation.input";
 
-fn processing<SE, PE>(cause: Error) -> InputError<SE, PE> {
+fn processing<PE>(cause: Error) -> InputError<PE> {
     InputError::Processing(cause)
 }
 
-fn ranges<'p, P: AsnDigest<'p>, W: Work, SE, const N: usize>(
+fn signature_value<'p, P: AsnDigest<'p>, W: Work>(
+    pending: DigestBatch<'p, P>,
+    pieces: &[Piece<'_>],
+    work: &W,
+    at: u64,
+) -> Result<DigestMemo<'p, P>, InputError<P::Error>> {
+    pending
+        .run(&mut Pieces(pieces), work)
+        .map_err(|cause| match cause {
+            StreamError::Source(timestamp::InputError::Resource(cause)) => {
+                processing(Error::resource(cause, FIELD, at))
+            }
+            StreamError::Source(timestamp::InputError::Receiver(cause)) => {
+                InputError::Receiver(cause)
+            }
+            StreamError::Callback(cause) => InputError::Digest(cause),
+            StreamError::Processing(cause) => processing(Error::Cms(cause)),
+        })
+}
+
+fn ranges<'p, P: AsnDigest<'p>, W: Work, const N: usize>(
     pending: DigestBatch<'p, P>,
     mut ranges: [&[u8]; N],
     work: &W,
     at: u64,
-) -> Result<DigestMemo<'p, P>, InputError<SE, P::Error>> {
+) -> Result<DigestMemo<'p, P>, InputError<P::Error>> {
     pending.run(&mut ranges, work).map_err(|cause| match cause {
         StreamError::Source(structured_cms::stream::RangesError::Resource(cause)) => {
             processing(Error::resource(cause, FIELD, at))
@@ -39,12 +70,12 @@ fn ranges<'p, P: AsnDigest<'p>, W: Work, SE, const N: usize>(
     })
 }
 
-fn projected<'p, P: AsnDigest<'p>, W: Work, SE>(
+fn projected<'p, P: AsnDigest<'p>, W: Work>(
     pending: DigestBatch<'p, P>,
     source: &mut structured_cms::encoding::DerFields<'_>,
     work: &W,
     at: u64,
-) -> Result<DigestMemo<'p, P>, InputError<SE, P::Error>> {
+) -> Result<DigestMemo<'p, P>, InputError<P::Error>> {
     pending.run(source, work).map_err(|cause| match cause {
         StreamError::Source(structured_cms::encoding::ProjectionError::Resource(cause)) => {
             processing(Error::resource(cause, FIELD, at))
@@ -57,14 +88,14 @@ fn projected<'p, P: AsnDigest<'p>, W: Work, SE>(
     })
 }
 
-fn tree<'p, 'd, P: AsnDigest<'p>, W: Work, SE>(
+fn tree<'p, 'd, P: AsnDigest<'p>, W: Work>(
     provider: &'p P,
     algorithms: &[Algorithm],
     elements: &[Element<'d>],
     pending: DigestBatch<'p, P>,
     work: &W,
     at: u64,
-) -> Result<DigestMemo<'p, P>, InputError<SE, P::Error>> {
+) -> Result<DigestMemo<'p, P>, InputError<P::Error>> {
     let mut items = work.vector();
     items
         .try_reserve_exact(elements.len())
@@ -83,41 +114,32 @@ fn tree<'p, 'd, P: AsnDigest<'p>, W: Work, SE>(
             .map_err(|cause| processing(Error::resource(cause, FIELD, element.span().start)))?;
     }
     derived_result(pending.run_requests(
-        &mut Tree::<P, SE>::new(provider, items.into_owned(), algorithms, at),
+        &mut Tree::new(provider, items.into_owned(), algorithms, at),
         work,
     ))
 }
 
 /// Enumerate members of an already parsed original field; no certificate,
 /// revocation, signer or proof grammar is decoded again.
-fn members<'d>(
-    mut fields: structured_asn1::ScopedReader<'d, '_>,
-    field: Option<Span>,
+fn members<'d, W: Work>(
+    field: Option<FieldsSource<'d>>,
+    work: &W,
     out: &mut OwnedVec<Element<'d>, impl Work>,
 ) -> Result<(), Error> {
     let Some(field) = field else {
         return Ok(());
     };
+    let mut fields = field.reader_in(work).map_err(Error::Cms)?;
     while let Some(element) = fields
         .next_element()
         .map_err(|cause| Error::encoding(cause, FIELD))?
     {
-        if element.span() != field {
-            continue;
-        }
-        let mut inside = fields
+        let inside = fields
             .enter(&element)
             .map_err(|cause| Error::encoding(cause, FIELD))?;
-        while let Some(member) = inside
-            .next_element()
-            .map_err(|cause| Error::encoding(cause, FIELD))?
-        {
-            out.try_push(member)
-                .map_err(|cause| Error::resource(cause, FIELD, member.span().start))?;
-        }
-        return Ok(());
+        extra_members(inside, out)?;
     }
-    Err(Error::Foreign { at: field.start })
+    Ok(())
 }
 fn extra_members<'d>(
     mut fields: structured_asn1::ScopedReader<'d, '_>,
@@ -180,39 +202,39 @@ impl<'m, 'd> View<'_, 'm, 'd> {
         }
         Ok(())
     }
-    /// The same literal content pass serves every actual proof algorithm.
-    /// Counters cover their PARENT signature content; roots cover carried or
-    /// explicitly supplied detached content, never the counter's own signature.
+    /// Counters cover their PARENT signature content, never their own
+    /// signature; roots cover the document content, whose hash for every
+    /// algorithm in order is `content`.
     #[cfg(test)]
-    pub(in crate::evidence) fn components<'p, P: AsnDigest<'p>, S: Source, W: Work>(
+    pub(in crate::evidence) fn components<'c, 'p, P: AsnDigest<'p>, W: Work>(
         &self,
         provider: &'p P,
         algorithms: &[Algorithm],
         operation: &Reader<'d>,
-        detached: Option<&mut S>,
+        content: &'c [&'c [u8]],
         utc: &LeapTable<'_>,
         current: &W,
-    ) -> Result<Eight<'p, P>, InputError<S::Error, P::Error>> {
-        self.components_in(provider, algorithms, operation, detached, utc, &[], current)
+    ) -> Result<Eight<'c, 'p, P>, InputError<P::Error>> {
+        self.components_in(provider, algorithms, operation, content, utc, &[], current)
     }
     #[expect(
         clippy::too_many_arguments,
-        reason = "Actual detached source, original/current execution and sealed later-proof coverage must remain distinct."
+        reason = "Completed content hashes, original/current execution and sealed later-proof coverage must remain distinct."
     )]
     #[expect(
         clippy::too_many_lines,
-        reason = "All eight normative sources form one source-bound ledger and a single content pass across the selected algorithms."
+        reason = "All eight normative sources form one source-bound ledger across the selected algorithms."
     )]
-    pub(in crate::evidence) fn components_in<'p, P: AsnDigest<'p>, S: Source, W: Work>(
+    pub(in crate::evidence) fn components_in<'c, 'p, P: AsnDigest<'p>, W: Work>(
         &self,
         provider: &'p P,
         algorithms: &[Algorithm],
         operation: &Reader<'d>,
-        detached: Option<&mut S>,
+        content: &'c [&'c [u8]],
         utc: &LeapTable<'_>,
         later: &[crate::timestamp::historical::Later<'_, 'm, 'd>],
         current: &W,
-    ) -> Result<Eight<'p, P>, InputError<S::Error, P::Error>> {
+    ) -> Result<Eight<'c, 'p, P>, InputError<P::Error>> {
         let poe = self.poe().ok_or(InputError::Foreign)?;
         let work = current.execution_for(operation.parser());
         let at = poe.element().span().start;
@@ -243,24 +265,8 @@ impl<'m, 'd> View<'_, 'm, 'd> {
             .map_err(|cause| processing(Error::Cms(cause)))?;
         let mut certificates = work.vector();
         let mut revocations = work.vector();
-        members(
-            message
-                .fields_source()
-                .reader_in(&work)
-                .map_err(|cause| processing(Error::Cms(cause)))?,
-            message.certificate_field(),
-            &mut certificates,
-        )
-        .map_err(processing)?;
-        members(
-            message
-                .fields_source()
-                .reader_in(&work)
-                .map_err(|cause| processing(Error::Cms(cause)))?,
-            message.revocation_field(),
-            &mut revocations,
-        )
-        .map_err(processing)?;
+        members(message.certificate_source(), &work, &mut certificates).map_err(processing)?;
+        members(message.revocation_source(), &work, &mut revocations).map_err(processing)?;
         if let Some(extra) = poe.certificates() {
             extra_members(
                 extra
@@ -357,8 +363,8 @@ impl<'m, 'd> View<'_, 'm, 'd> {
             unsigned.try_push(attribute.element).map_err(resource)?;
         }
         // All known field syntax and catalogue membership precede the first
-        // provider state and caller content read, including material late in
-        // the source and algorithms whose output widths happen to coincide.
+        // provider state, including material late in the source and algorithms
+        // whose output widths happen to coincide.
         // §6.5.1 Hc/Hr/Hu use WHOLE encodings as received/stored,
         // including legal BER. Only Hv/Ht above select DER projection.
         // https://www.etsi.org/deliver/etsi_ts/101700_101799/101733/02.02.01_60/ts_101733v020201p.pdf
@@ -384,65 +390,124 @@ impl<'m, 'd> View<'_, 'm, 'd> {
         if let Some((span, _)) = signer.signed() {
             covered.try_push(span).map_err(resource)?;
         }
-        let mut content = if let Some(parent) = self
+        let parent = match self
             .prepared
             .counter_parent(self.required().signature, operation)
             .map_err(processing)?
         {
-            ContentInput::<S>::Counter(
+            Some(parent) => Some(
                 self.prepared
                     .signature_of(parent, operation)
                     .map_err(processing)?,
-            )
-        } else if let Some(content) = message.content().content() {
-            ContentInput::Carried(content)
-        } else {
-            ContentInput::Detached(detached.ok_or(InputError::Foreign)?)
+            ),
+            None => None,
         };
-        // Admission above precedes all caller I/O. Each component has exactly
-        // one source pass across the complete selected digest request batch.
+        // Each component has exactly one source pass across the complete
+        // selected digest request batch.
         Eight::build(
-            provider,
             algorithms,
             &work,
             at,
             covered.into_owned(),
-            |index, pending, work| match index {
-                0 => {
-                    let kind = message.content().kind();
-                    let length =
-                        structured_asn1::length::DerLength::new(kind.as_bytes().len() as u64);
-                    ranges(
-                        pending,
-                        [&[6][..], length.as_bytes(), kind.as_bytes()],
-                        work,
-                        at,
-                    )
+            |index, work| {
+                if index == 1 && parent.is_none() {
+                    return Ok(Part::Content(content));
                 }
-                1 => pending
-                    .run(&mut content, work)
-                    .map_err(|cause| match cause {
-                        StreamError::Source(cause) => InputError::Content(cause),
-                        StreamError::Callback(cause) => InputError::Digest(cause),
-                        StreamError::Processing(cause) => processing(Error::Cms(cause)),
-                    }),
-                2 => tree(provider, algorithms, &certificates, pending, work, at),
-                3 => tree(provider, algorithms, &revocations, pending, work, at),
-                4 => projected(pending, &mut identity, work, at),
-                5 => {
-                    let (span, contents) = protected;
-                    let length = structured_asn1::length::DerLength::new(contents.len() as u64);
-                    ranges(
-                        pending,
-                        [&[0x31][..], length.as_bytes(), contents],
-                        work,
-                        span.start,
-                    )
+                let pending = batch(provider, algorithms, work, at)?;
+                match index {
+                    0 => {
+                        let kind = message.content_kind();
+                        let length =
+                            structured_asn1::length::DerLength::new(kind.as_bytes().len() as u64);
+                        ranges(
+                            pending,
+                            [&[6][..], length.as_bytes(), kind.as_bytes()],
+                            work,
+                            at,
+                        )
+                    }
+                    1 => signature_value(pending, parent.unwrap_or_default(), work, at),
+                    2 => tree(provider, algorithms, &certificates, pending, work, at),
+                    3 => tree(provider, algorithms, &revocations, pending, work, at),
+                    4 => projected(pending, &mut identity, work, at),
+                    5 => {
+                        let (span, contents) = protected;
+                        let length = structured_asn1::length::DerLength::new(contents.len() as u64);
+                        ranges(
+                            pending,
+                            [&[0x31][..], length.as_bytes(), contents],
+                            work,
+                            span.start,
+                        )
+                    }
+                    6 => projected(pending, &mut signature, work, at),
+                    7 => tree(provider, algorithms, &unsigned, pending, work, at),
+                    _ => unreachable!("Eight invokes exactly the eight schema components"),
                 }
-                6 => projected(pending, &mut signature, work, at),
-                7 => tree(provider, algorithms, &unsigned, pending, work, at),
-                _ => unreachable!("Eight invokes exactly the eight schema components"),
+                .map(Part::Hashed)
             },
         )
     }
+
+    /// Hm of a root signature for every algorithm in order, out of the digests
+    /// the one content pass completed. Empty at a counter, whose Hm covers the
+    /// signature of its parent.
+    #[expect(
+        clippy::result_large_err,
+        reason = "The refusal is the caller's own failure type; boxing it would allocate on a resource refusal."
+    )]
+    pub(super) fn content_hashes<'c, P, PE, RE, AE, HE>(
+        &self,
+        provider: &P,
+        algorithms: &[Algorithm],
+        operation: &Reader<'d>,
+        content: Option<&'c ContentDigests<'_, P>>,
+    ) -> Result<OwnedVec<&'c [u8]>, CheckError<PE, RE, AE, HE>>
+    where
+        P: for<'scope> SignatureProvider<'scope, Error = PE>,
+    {
+        let work = operation.execution();
+        let property = self.required().property;
+        let mut hashes = work.vector();
+        if self
+            .prepared
+            .counter_parent(self.required().signature, operation)
+            .map_err(CheckError::Processing)?
+            .is_some()
+        {
+            return Ok(hashes.into_owned());
+        }
+        let content = content.ok_or(CheckError::MissingContent { property })?;
+        let message = self.prepared.document().message();
+        content
+            .require(message, provider)
+            .map_err(|cause| CheckError::Processing(Error::Cms(cause)))?;
+        let resource =
+            |cause| CheckError::Processing(Error::resource(cause, FIELD, property.span().start));
+        hashes
+            .try_reserve_exact(algorithms.len())
+            .map_err(resource)?;
+        for algorithm in algorithms {
+            let hash = match content
+                .find(message, provider, *algorithm, &work)
+                .map_err(|cause| CheckError::Content(ContentInputError::Check(cause)))?
+            {
+                Some(hash) => hash.as_bytes(),
+                // The recipe reports the unimplemented algorithm itself,
+                // before any component is used.
+                None if !implements(provider, *algorithm) => &[],
+                None => {
+                    return Err(CheckError::Content(ContentInputError::MissingDigest(
+                        *algorithm,
+                    )));
+                }
+            };
+            hashes.try_push(hash).map_err(resource)?;
+        }
+        Ok(hashes.into_owned())
+    }
+}
+
+fn implements<'p, P: AsnDigest<'p>>(provider: &'p P, algorithm: Algorithm) -> bool {
+    provider.identity(algorithm).is_some()
 }

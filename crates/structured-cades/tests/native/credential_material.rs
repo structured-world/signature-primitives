@@ -242,15 +242,16 @@ fn credential_material_needs_the_actual_owner_and_keeps_refusals_sticky() {
         };
         let mut requests = work.vector();
         requests.try_push(plan).unwrap();
-        let checks = DocumentBatch::prepare(
+        let (checks, _) = DocumentBatch::prepare(
             &oracle,
-            &message,
+            message.metadata(),
             requests.into_owned(),
+            &[],
             ContentMode::Carried,
             &operation,
         )
         .unwrap()
-        .run_carried()
+        .run_carried(&message)
         .unwrap();
         let document = Document::new(&message, &operation).unwrap();
         let prepared = Preparation::read(&document, selected, Level::Basic, &operation).unwrap();

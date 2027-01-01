@@ -14,11 +14,12 @@ use structured_asn1::{
 use structured_cms::{
     octets::Piece,
     provider::{SignatureAnswer, SignatureProvider},
+    signed::Metadata,
     stream::{Receiver, Refused, Source},
     timestamp::{
         self as tsp, CheckContext, ProfileCheckError, ProfileFailure, ProfileSource, Token,
     },
-    verify::ContentAgreement,
+    verify::{ContentAgreement, ContentDigests},
 };
 use structured_ltv::{
     pki::CheckedPath,
@@ -44,7 +45,7 @@ pub mod historical;
 pub mod references;
 pub(crate) mod requirements;
 pub use archive::{
-    ArchiveCheckError, ArchiveChecked, ArchiveError, ArchiveStreamError, ArchiveView, NoDetached,
+    ArchiveCheckError, ArchiveChecked, ArchiveError, ArchiveStreamError, ArchiveView,
     ScopeError as ArchiveScopeError,
 };
 
@@ -206,13 +207,9 @@ impl<'m, 'd, 'p> Checked<'m, 'd, 'p> {
     }
 }
 
-/// A format-selected source pass, preserving its original acquisition cause.
+/// Refusal while streaming the octets of a signature value.
 #[derive(Debug)]
-pub enum InputError<E> {
-    /// Original explicit detached source failed.
-    Detached(E),
-    /// Original carried source/segment traversal failed.
-    Carried(structured_cms::octets::SourceError),
+pub enum InputError {
     /// Original metadata admission failed before accessing a fragment.
     Resource(structured_asn1::memory::MemoryError),
     /// Common stream holds the original refused receiver cause.
@@ -230,6 +227,12 @@ pub enum CheckError<SE, PE, RE, FE = core::convert::Infallible> {
     /// Requested entry does not cover this kind of input, or a path has no
     /// actual target. Refused before provider/source side effects.
     Selection(Error),
+    /// The token covers the document content, and no completed digests of it
+    /// were supplied. Nothing is known about the imprint.
+    MissingContent {
+        /// Original timestamp attribute.
+        property: Node,
+    },
     /// Known validation-values syntax is malformed. The original unchanged
     /// causes remain available from this context's retained properties.
     Material {
@@ -256,9 +259,9 @@ pub enum ProfileError<PE, E> {
     Input(E),
 }
 
-struct Pieces<'s, 'd>(&'s [Piece<'d>]);
+pub(crate) struct Pieces<'s, 'd>(pub(crate) &'s [Piece<'d>]);
 impl Source for Pieces<'_, '_> {
-    type Error = InputError<core::convert::Infallible>;
+    type Error = InputError;
     fn stream<W: Work>(
         &mut self,
         receiver: &mut impl Receiver,
@@ -274,29 +277,39 @@ impl Source for Pieces<'_, '_> {
     }
 }
 
-pub(crate) enum ContentInput<'s, 'd, S> {
-    Carried(&'s structured_cms::Octets<'d>),
+/// What a content timestamp covers. RFC 5652 §11.4 signs the value of the
+/// parent signature at a counter, and the document content at the root.
+/// <https://www.rfc-editor.org/rfc/rfc5652#section-11.4>
+enum ContentInput<'s, 'd, 'content, P: SignatureProvider<'content>> {
     Counter(&'s [Piece<'d>]),
-    Detached(&'s mut S),
+    Root {
+        digests: &'s ContentDigests<'content, P>,
+        message: &'s Metadata<'d>,
+    },
 }
-impl<S: Source> Source for ContentInput<'_, '_, S> {
-    type Error = InputError<S::Error>;
-    fn stream<W: Work>(
+impl<'content, P, PE, Q> tsp::ComputedInput<P, PE> for ContentInput<'_, '_, 'content, Q>
+where
+    Q: SignatureProvider<'content, Error = PE>,
+{
+    type Error = tsp::ContentInputError<PE>;
+    fn compute<'context, 'reader, 'document>(
         &mut self,
-        receiver: &mut impl Receiver,
-        work: &W,
-    ) -> Result<(), Self::Error> {
+        context: &'context tsp::ImprintContext<'reader, 'document, P, Self::Error>,
+    ) -> Result<tsp::ImprintProof<'context>, tsp::InputFailure<Self::Error>>
+    where
+        P: structured_pkix::algorithm::digest::AsnDigest<'document, Error = PE>,
+    {
         match self {
-            Self::Carried(source) => source.stream(receiver, work).map_err(InputError::Carried),
-            Self::Detached(source) => source.stream(receiver, work).map_err(InputError::Detached),
+            Self::Root { digests, message } => context
+                .compare_content(*digests, message)
+                .map_err(tsp::InputFailure::Source),
             Self::Counter(pieces) => {
+                let mut state = context.start()?;
                 for piece in *pieces {
-                    work.charge_work(1).map_err(InputError::Resource)?;
-                    receiver
-                        .write(piece.as_bytes())
-                        .map_err(InputError::Receiver)?;
+                    state.write(piece.as_bytes())?;
                 }
-                Ok(())
+                let output = state.finish()?;
+                Ok(context.compare(&output)?)
             }
         }
     }
@@ -320,13 +333,19 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
         self.reader
     }
 
-    /// Checks a content timestamp against the actual original carried input.
-    /// At a counter this is the parent's signature octets; at the root this is
-    /// eContent. An absent root eContent requires the separate explicit detached
-    /// operation, and never silently selects the signature or empty bytes.
+    /// Checks a content timestamp. At a counter it covers the parent's signature
+    /// octets, which are here. At the root it covers the document content, and
+    /// `content` is what the one pass over that content completed: nothing is
+    /// read again, wherever the content is.
+    ///
+    /// # Errors
+    /// A root token without `content`, or with digests of another message or
+    /// another provider instance, is refused before the provider runs. An
+    /// algorithm that pass was not asked for is a missing digest, not a
+    /// mismatch: [`Preparation::content_digests`] names the ones needed.
     #[expect(
         clippy::result_large_err,
-        reason = "carried-content failures retain original envelope/information maps without allocating while reporting resource refusal"
+        reason = "content failures retain original envelope/information maps without allocating while reporting resource refusal"
     )]
     pub fn check_content<'a, 'p, P, PE, RE>(
         &'a self,
@@ -334,8 +353,9 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
         path: &'p CheckedPath<'d>,
         certificate_parent: &Reader<'d>,
         time: &CheckTime<'_, 'd>,
+        content: Option<&ContentDigests<'_, P>>,
         recognizes: impl FnMut(&tsp::TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
-    ) -> Result<Checked<'m, 'd, 'p>, CheckError<InputError<core::convert::Infallible>, PE, RE>>
+    ) -> Result<Checked<'m, 'd, 'p>, CheckError<tsp::ContentInputError<PE>, PE, RE>>
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
     {
@@ -344,69 +364,31 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
                 at: self.entry.property().span().start,
             }));
         }
-        let original = if let Some(pieces) = self
+        let mut input = if let Some(pieces) = self
             .prepared
             .counter_content_input(self.ordinal, self.reader)
             .map_err(CheckError::Selection)?
         {
-            ContentInput::<NoDetached>::Counter(pieces)
+            ContentInput::Counter(pieces)
         } else {
-            let source = self
-                .prepared
-                .document()
-                .message()
-                .content()
-                .content()
-                .ok_or_else(|| {
-                    CheckError::Selection(Error::Foreign {
-                        at: self.entry.property().span().start,
-                    })
-                })?;
-            ContentInput::Carried(source)
+            let digests = content.ok_or(CheckError::MissingContent {
+                property: self.entry.property(),
+            })?;
+            let message = self.prepared.document().message();
+            digests
+                .require(message, provider)
+                .map_err(|cause| CheckError::Selection(Error::Cms(cause)))?;
+            ContentInput::Root { digests, message }
         };
-        self.check(
+        self.check_computed_profile(
             provider,
             path,
             certificate_parent,
             time,
-            &mut { original },
-            recognizes,
-        )
-    }
-
-    /// Checks an explicit detached root content input. A counter, signature
-    /// timestamp or original carried payload refuses before source/provider use.
-    #[expect(
-        clippy::result_large_err,
-        reason = "detached acquisition cause and both original source maps must survive the failed pass without a new allocation"
-    )]
-    pub fn check_detached_content<'a, 'p, P, S: Source, PE, RE>(
-        &'a self,
-        provider: &'a P,
-        path: &'p CheckedPath<'d>,
-        certificate_parent: &Reader<'d>,
-        time: &CheckTime<'_, 'd>,
-        detached: &mut S,
-        recognizes: impl FnMut(&tsp::TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
-    ) -> Result<Checked<'m, 'd, 'p>, CheckError<InputError<S::Error>, PE, RE>>
-    where
-        P: for<'scope> SignatureProvider<'scope, Error = PE>,
-    {
-        if self.entry.purpose() != Purpose::Content
-            || self.entry.owner() != Node::of(self.prepared.signer().span())
-            || !self.prepared.document().message().content().is_detached()
-        {
-            return Err(CheckError::Selection(Error::Foreign {
-                at: self.entry.property().span().start,
-            }));
-        }
-        self.check(
-            provider,
-            path,
-            certificate_parent,
-            time,
-            &mut ContentInput::Detached(detached),
-            recognizes,
+            &mut input,
+            (recognizes, |_| {
+                Ok::<(), ProfileFailure<core::convert::Infallible>>(())
+            }),
         )
     }
 
@@ -426,7 +408,7 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
         certificate_parent: &Reader<'d>,
         time: &CheckTime<'_, 'd>,
         recognizes: impl FnMut(&tsp::TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
-    ) -> Result<Checked<'m, 'd, 'p>, CheckError<InputError<core::convert::Infallible>, PE, RE>>
+    ) -> Result<Checked<'m, 'd, 'p>, CheckError<InputError, PE, RE>>
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
     {
@@ -444,38 +426,12 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
                     at: self.entry.property().span().start,
                 })
             })?;
-        self.check(
-            provider,
-            path,
-            certificate_parent,
-            time,
-            &mut Pieces(pieces),
-            recognizes,
-        )
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "dispatch preserves the complete mapped refusal from the one common profile check"
-    )]
-    fn check<'a, 'p, P, S: Source, PE, RE>(
-        &'a self,
-        provider: &'a P,
-        path: &'p CheckedPath<'d>,
-        certificate_parent: &Reader<'d>,
-        time: &CheckTime<'_, 'd>,
-        covered: &mut S,
-        recognizes: impl FnMut(&tsp::TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
-    ) -> Result<Checked<'m, 'd, 'p>, CheckError<S::Error, PE, RE>>
-    where
-        P: for<'scope> SignatureProvider<'scope, Error = PE>,
-    {
         self.check_profile(
             provider,
             path,
             certificate_parent,
             time,
-            covered,
+            &mut Pieces(pieces),
             (recognizes, |_| {
                 Ok::<(), ProfileFailure<core::convert::Infallible>>(())
             }),

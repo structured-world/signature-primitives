@@ -1,4 +1,6 @@
 //! Independent normative byte assembly and real SHA256 over historical inputs.
+#[path = "support/content.rs"]
+mod content_fixture;
 mod support;
 
 #[path = "historical_inputs/references.rs"]
@@ -16,7 +18,7 @@ use structured_cades::{
     prepare::Preparation,
     source::Document,
     timestamp::{
-        self, NoDetached,
+        self,
         historical::{
             Edition, Framing, HistoricalInput, OriginalSnapshot, SelectionError, Variant,
         },
@@ -26,6 +28,7 @@ use structured_cms::{
     SignedData, oid,
     stream::{Receiver, Refused, Source},
     timestamp::ImprintAgreement,
+    verify::NoContent,
 };
 use support::{Oracle, attribute, certificate, memory, message, signer, tlv};
 
@@ -337,7 +340,7 @@ fn v2_both_framings_share_one_detached_payload_pass() {
                     .unwrap();
             assert_eq!(prepared.timestamps().len(), 1);
             assert!(matches!(
-                HistoricalInput::<NoDetached>::project(
+                HistoricalInput::<NoContent>::project(
                     &prepared,
                     0,
                     Edition::Rfc5126,
@@ -353,6 +356,10 @@ fn v2_both_framings_share_one_detached_payload_pass() {
                 bytes: b"payload",
                 passes: &passes,
             };
+            let first_pass = Oracle::new();
+            let content =
+                content_fixture::digests(&first_pass, &original, &operation, Some(b"payload"));
+            let mut source = content.reread(&mut source).unwrap();
             let mut input = HistoricalInput::project(
                 &prepared,
                 0,
@@ -427,7 +434,7 @@ fn original_snapshot_retains_ber_wrapper_which_projection_cannot_recover() {
         let prepared =
             Preparation::read(&document, &message.signers()[0], Level::Basic, &reader).unwrap();
         let provider = Oracle::new();
-        let mut projection = HistoricalInput::<NoDetached>::project(
+        let mut projection = HistoricalInput::<NoContent>::project(
             &prepared,
             0,
             Edition::Rfc5126,
@@ -451,7 +458,7 @@ fn original_snapshot_retains_ber_wrapper_which_projection_cannot_recover() {
         .unwrap();
         assert_eq!(projected, ImprintAgreement::Differs);
         assert_eq!(projection.framing(), Framing::CanonicalDefiniteProjection);
-        let mut input = HistoricalInput::<NoDetached>::from_snapshot(
+        let mut input = HistoricalInput::<NoContent>::from_snapshot(
             &prepared,
             0,
             Edition::Rfc5126,
@@ -514,7 +521,7 @@ fn v1_editions_are_explicit_and_early_contents_keep_normative_order() {
             let prepared =
                 Preparation::read(&document, &message.signers()[0], Level::Basic, &reader).unwrap();
             assert!(matches!(
-                HistoricalInput::<NoDetached>::project(
+                HistoricalInput::<NoContent>::project(
                     &prepared,
                     0,
                     Edition::Rfc5126,
@@ -525,7 +532,7 @@ fn v1_editions_are_explicit_and_early_contents_keep_normative_order() {
                 ),
                 Err(SelectionError::WrongEdition)
             ));
-            let mut input = HistoricalInput::<NoDetached>::project(
+            let mut input = HistoricalInput::<NoContent>::project(
                 &prepared,
                 0,
                 edition,
@@ -654,9 +661,10 @@ fn legacy_token_cannot_enter_the_modern_archive_dispatcher() {
             reference: Some(interval.to_instant()),
             policy_accuracy: None,
         };
+        let digests = content_fixture::digests(&oracle, &message, &operation, None);
         let starts = oracle.starts.get();
         let result = timestamp::with_token(&prepared, ordinal, &operation, |context| {
-            context.check_archive_carried(&oracle, &path, &operation, &time, |_, _| {
+            context.check_archive(&oracle, &path, &operation, &time, &digests, |_, _| {
                 Ok::<_, Infallible>(true)
             })
         });
@@ -672,7 +680,7 @@ fn legacy_token_cannot_enter_the_modern_archive_dispatcher() {
             "wrong format dispatch"
         );
         assert_eq!(oracle.starts.get(), starts);
-        let mut input = HistoricalInput::<NoDetached>::project(
+        let mut input = HistoricalInput::<NoContent>::project(
             &prepared,
             ordinal,
             edition,
@@ -762,7 +770,7 @@ fn signed_historical_attribute_keeps_its_source_but_fails_placement() {
         "historical signed placement"
     );
     assert!(matches!(
-        HistoricalInput::<NoDetached>::project(
+        HistoricalInput::<NoContent>::project(
             &prepared,
             0,
             Edition::Rfc5126,
@@ -840,7 +848,7 @@ fn other_root_counter_keeps_original_fields_and_parent_binding() {
         assert_eq!(prepared.timestamps().len(), 1);
         let owner = prepared.parallel_counters()[0].node();
         assert_eq!(prepared.timestamps()[0].owner(), owner);
-        let input = HistoricalInput::<NoDetached>::from_snapshot(
+        let input = HistoricalInput::<NoContent>::from_snapshot(
             &prepared,
             0,
             Edition::Rfc5126,
@@ -1042,7 +1050,7 @@ fn later_receipt_covers_earlier_value_in_same_archive_attribute() {
     );
     let starts = oracle.starts.get();
     assert!(matches!(
-        HistoricalInput::<NoDetached>::project(
+        HistoricalInput::<NoContent>::project(
             &prepared,
             a,
             Edition::Rfc5126,
@@ -1059,7 +1067,7 @@ fn later_receipt_covers_earlier_value_in_same_archive_attribute() {
         reference: Some(interval.to_instant()),
         policy_accuracy: None,
     };
-    let mut input = HistoricalInput::<NoDetached>::project(
+    let mut input = HistoricalInput::<NoContent>::project(
         &prepared,
         b,
         Edition::Rfc5126,
@@ -1091,7 +1099,7 @@ fn later_receipt_covers_earlier_value_in_same_archive_attribute() {
             structured_asn1::memory::MemoryAccount::new(1 << 20, allowance),
         ));
         let query = parser.read(&[], 900).unwrap().with_execution(&current);
-        let result = HistoricalInput::<NoDetached>::project(
+        let result = HistoricalInput::<NoContent>::project(
             &prepared,
             a,
             Edition::Rfc5126,
@@ -1107,7 +1115,7 @@ fn later_receipt_covers_earlier_value_in_same_archive_attribute() {
         drop(result);
         assert_eq!(current.used(), 0);
     }
-    let mut input = HistoricalInput::<NoDetached>::project(
+    let mut input = HistoricalInput::<NoContent>::project(
         &prepared,
         a,
         Edition::Rfc5126,
@@ -1207,7 +1215,7 @@ fn later_receipt_covers_earlier_value_in_same_archive_attribute() {
         .iter()
         .position(|entry| entry.value().unwrap().as_bytes() == next)
         .unwrap();
-    let mut input = HistoricalInput::<NoDetached>::from_snapshot(
+    let mut input = HistoricalInput::<NoContent>::from_snapshot(
         &prepared,
         b,
         Edition::Rfc5126,
@@ -1309,15 +1317,16 @@ fn assert_credential_scope<'m, 'd>(
     };
     let mut plans = work.vector();
     plans.try_push(plan).unwrap();
-    let checks = structured_cms::verify::DocumentBatch::prepare(
+    let (checks, _) = structured_cms::verify::DocumentBatch::prepare(
         oracle,
         message,
         plans.into_owned(),
+        &[],
         structured_cms::verify::ContentMode::Carried,
         operation,
     )
     .unwrap()
-    .run_carried()
+    .run_carried(prepared.document().resident().unwrap())
     .unwrap();
     let binding = basic::bind(
         prepared,
@@ -1424,7 +1433,7 @@ fn historical_recipe_checks_current_capacity_work_and_original_session() {
         let current = Memory::new(Arc::new(MemoryAccount::new(capacity, work)));
         let operation = parser.read(&[], 900).unwrap().with_execution(&current);
         assert!(matches!(
-            HistoricalInput::<NoDetached>::project(
+            HistoricalInput::<NoContent>::project(
                 &prepared,
                 0,
                 Edition::Rfc5126,
@@ -1440,7 +1449,7 @@ fn historical_recipe_checks_current_capacity_work_and_original_session() {
     let foreign = Parser::ber(parser.memory().clone());
     let foreign = foreign.read(&[], 900).unwrap();
     assert!(matches!(
-        HistoricalInput::<NoDetached>::project(
+        HistoricalInput::<NoContent>::project(
             &prepared,
             0,
             Edition::Rfc5126,
@@ -1498,7 +1507,7 @@ fn snapshot_binding_retains_its_original_local_ceiling() {
         .unwrap();
     let held = reader.memory().used();
     assert!(matches!(
-        HistoricalInput::<NoDetached>::from_snapshot(
+        HistoricalInput::<NoContent>::from_snapshot(
             &prepared,
             0,
             Edition::Rfc5126,

@@ -2,29 +2,31 @@
 
 use structured_asn1::memory::{HashWork, MemoryError, Work};
 use structured_asn1::{Element, Encoding, Parser, Reader, ScopedReader, Span};
-use structured_cms::{SignedData, signer::SignerInfo};
+use structured_cms::{SignedData, signed::Metadata, signer::SignerInfo};
 use structured_ltv::source::{Location, Snapshot, Source};
 
 /// Identity of the borrowed immutable `SignedData` model. No bytes are hashed,
 /// copied or compared to answer identity; independently parsed copies differ.
 #[derive(Clone, Copy)]
-pub struct DocumentId<'model, 'document>(&'model SignedData<'document>);
+pub struct DocumentId<'model, 'document>(Document<'model, 'document>);
 
 impl<'m, 'd> DocumentId<'m, 'd> {
     pub(crate) fn source(self) -> Document<'m, 'd> {
-        Document { message: self.0 }
+        self.0
     }
 }
 
 impl core::fmt::Debug for DocumentId<'_, '_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("DocumentId").field(&self.0.span()).finish()
+        f.debug_tuple("DocumentId")
+            .field(&self.0.message.span())
+            .finish()
     }
 }
 
 impl PartialEq for DocumentId<'_, '_> {
     fn eq(&self, other: &Self) -> bool {
-        core::ptr::eq(self.0, other.0)
+        core::ptr::eq(self.0.message, other.0.message)
     }
 }
 
@@ -136,21 +138,53 @@ impl<'a> Value<'a> {
 /// Borrowed original document, without an extra parser or storage owner.
 /// Holding this borrow prevents mutation of its parsed model. Two wrappers
 /// over the SAME model share identity; separately parsed equal bytes do not.
+#[derive(Clone, Copy)]
 pub struct Document<'model, 'document> {
-    message: &'model SignedData<'document>,
+    message: &'model Metadata<'document>,
+    resident: Option<&'model SignedData<'document>>,
 }
 
 impl<'m, 'd> Document<'m, 'd> {
     /// Checks producing-parser provenance before exposing this identity domain.
     pub fn new(message: &'m SignedData<'d>, parent: &Reader<'_>) -> structured_cms::Result<Self> {
-        message.require_session(parent, "cades")?;
-        Ok(Self { message })
+        Ok(Self {
+            resident: Some(message),
+            ..Self::from_metadata(message.metadata(), parent)?
+        })
     }
 
-    /// Original full CMS container, including material and parallel signers.
+    /// A document whose content is not in memory, such as one read by
+    /// [`ranged::Message`](structured_cms::signed::ranged::Message).
+    ///
+    /// Checks that need the content take its completed digests, or read its
+    /// original octets from the message itself. The few operations that compare
+    /// or copy resident content refuse such a document.
+    pub fn from_metadata(
+        message: &'m Metadata<'d>,
+        parent: &Reader<'_>,
+    ) -> structured_cms::Result<Self> {
+        message.require_session(parent, "cades")?;
+        Ok(Self {
+            message,
+            resident: None,
+        })
+    }
+
+    /// Original CMS container without its content, including material and
+    /// parallel signers.
     #[must_use]
-    pub fn message(&self) -> &'m SignedData<'d> {
+    pub fn message(&self) -> &'m Metadata<'d> {
         self.message
+    }
+
+    /// The same container with its content, when that is in memory.
+    #[must_use]
+    pub fn resident(&self) -> Option<&'m SignedData<'d>> {
+        self.resident
+    }
+
+    pub(crate) fn require_resident(&self, at: u64) -> crate::Result<&'m SignedData<'d>> {
+        self.resident.ok_or(crate::Error::ContentNotResident { at })
     }
 
     /// Locates one of the root container's actual signers, refusing substitutes.
@@ -176,7 +210,7 @@ impl<'m, 'd> Source for Document<'m, 'd> {
         Snapshot {
             // The reference travels with each receipt's identity. A dropped
             // model/address reused by another parse cannot create an ABA match.
-            document: DocumentId(self.message),
+            document: DocumentId(*self),
             generation: (),
         }
     }

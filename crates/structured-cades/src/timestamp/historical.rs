@@ -27,6 +27,7 @@ use structured_cms::{
     timestamp::{
         self as tsp, ComputedInput, ImprintAgreement, ImprintContext, ImprintProof, InputFailure,
     },
+    verify::BoundContent,
 };
 use structured_ltv::{
     material::Coverage,
@@ -328,7 +329,7 @@ pub enum StreamError<E> {
     Processing(Error),
 }
 
-impl<'s, 'm, 'd, S> HistoricalInput<'s, 'm, 'd, S> {
+impl<'s, 'm, 'd, S: BoundContent> HistoricalInput<'s, 'm, 'd, S> {
     /// Uses a genuine earlier unsigned field, including its original BER
     /// wrapper and EOC. Signed fields, global material fields and the complete
     /// previous attribute multiset are bound to this current owner FIRST.
@@ -425,7 +426,19 @@ impl<'s, 'm, 'd, S> HistoricalInput<'s, 'm, 'd, S> {
             return Err(SelectionError::WrongOccurrence);
         }
         let chosen = selection::choose(prepared, ordinal, edition, previous, later, operation)?;
-        let content = prepared.document().message().content().content();
+        let message = prepared.document().message();
+        if let Some(source) = &detached {
+            source.require(message).map_err(Error::Cms)?;
+        }
+        let content = if message.is_detached() {
+            None
+        } else {
+            prepared
+                .document()
+                .require_resident(target.property().span().start)?
+                .content()
+                .content()
+        };
         let payload = match (edition, content, detached) {
             (Edition::Rfc3126, Some(source), _) => Payload::Carried(source),
             (Edition::Rfc5126, None, Some(source)) => Payload::Detached(source),

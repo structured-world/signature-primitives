@@ -10,7 +10,10 @@ use structured_asn1::{
     Reader,
     memory::{OwnedVec, Work},
 };
-use structured_cms::{SignedData, signed::CertificateChoice, timestamp::Token};
+use structured_cms::{
+    signed::{CertificateChoice, Metadata},
+    timestamp::Token,
+};
 use structured_ltv::{
     material::{self, ArtifactRef, ArtifactSource, CarriedOrigin, Occurrence},
     source::Query,
@@ -179,7 +182,7 @@ impl<'p, 'm, 'd> Pool<'p, 'm, 'd> {
                 continue;
             };
             collect(
-                model.token.message(),
+                model.token.message().metadata(),
                 Some(model.ordinal),
                 operation,
                 &mut crls,
@@ -367,7 +370,7 @@ impl<'p, 'm, 'd> Pool<'p, 'm, 'd> {
                 continue;
             };
             certificates(
-                token.token.message(),
+                token.token.message().metadata(),
                 Some(token.ordinal),
                 self.prepared,
                 &mut index,
@@ -432,7 +435,7 @@ impl<'p, 'm, 'd> Pool<'p, 'm, 'd> {
 }
 
 fn certificates<'s, 'm, 'd, Q>(
-    message: &'s SignedData<'d>,
+    message: &'s Metadata<'d>,
     token: Option<usize>,
     prepared: &Preparation<'m, 'd>,
     index: &mut Index<'s, 'm, 'd, Q::Work>,
@@ -539,7 +542,7 @@ fn revocation_occurrence<'m, 'd>(
 }
 
 fn collect<'d, W: Work>(
-    message: &SignedData<'d>,
+    message: &Metadata<'d>,
     token: Option<usize>,
     operation: &Reader<'d>,
     crls: &mut OwnedVec<Crl<'d>, W>,

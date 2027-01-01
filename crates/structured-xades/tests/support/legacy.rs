@@ -334,7 +334,8 @@ fn inspection_keeps_historical_xml_and_encoded_occurrences_distinct() {
 #[test]
 fn retained_historical_token_keeps_origin_budget_and_excludes_xml_slots() {
     // XML placeholders do not advance the global encapsulated ordinal.
-    // A later query cannot replace an exhausted original decoding account.
+    // The source parser keeps its local ceiling. Only the current query
+    // pays for new work, even after the retention account is exhausted.
     use structured_asn1::Parser;
     use timestamp::{RetainedToken, TokenPipelineError, TokenProfile};
     let profile = Profile::V122;
@@ -343,9 +344,18 @@ fn retained_historical_token_keeps_origin_budget_and_excludes_xml_slots() {
     let stamp = append(&mut xml, 7, ns, "SignatureTimeStamp");
     let placeholder = append(&mut xml, stamp, ns, "XMLTimeStamp");
     let encoded = append(&mut xml, stamp, ns, "EncapsulatedTimeStamp");
+    let sibling = append(&mut xml, stamp, ns, "EncapsulatedTimeStamp");
     xml.binary = inspection_token();
-    let origin = funded();
-    xml.binary_parser.replace(Some(Parser::ber(origin.clone())));
+    let origin = Parser::new(
+        structured_asn1::Encoding::Ber,
+        structured_asn1::Limits {
+            max_work: 1,
+            ..structured_asn1::Limits::default()
+        },
+        funded(),
+    );
+    origin.read(&[], 0).unwrap().charge(1).unwrap();
+    xml.binary_parser.replace(Some(origin));
     let work = funded();
     let parser = Parser::der(work.clone());
     let operation = parser.read(&[], 0).unwrap();
@@ -376,24 +386,36 @@ fn retained_historical_token_keeps_origin_budget_and_excludes_xml_slots() {
         },
     )
     .unwrap();
-    assert_eq!(seen, [(placeholder, 0), (encoded, 1)]);
-    assert_eq!(sources.len(), 1);
+    assert_eq!(seen, [(placeholder, 0), (encoded, 1), (sibling, 2)]);
+    assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].token_index(), 1);
-    origin.charge_work(origin.work_remaining() as u64).unwrap();
     let current = Parser::der(funded());
     let query = current.read(&[], 0).unwrap();
     let refused = sources[0].with_entry_in::<(), ()>(&query, |_| panic!("unfunded source"));
-    match refused {
-        Err(TokenPipelineError::Reader { location, cause }) => {
-            assert_eq!(location.node, encoded);
-            assert!(cause.is_resource());
-        }
-        Err(TokenPipelineError::Token { location, cause }) => {
-            assert_eq!(location.node, encoded);
-            assert!(cause.is_resource());
-        }
-        _ => panic!("expected terminal resource error"),
-    }
+    let Err(TokenPipelineError::Reader { location, cause }) = refused else {
+        panic!("source work must be checked before opening the reader");
+    };
+    assert_eq!(location.node, encoded);
+    assert_eq!(
+        cause.code(),
+        structured_asn1::ErrorCode::LimitExceeded(structured_asn1::Limit::Work)
+    );
+    work.charge_work(work.work_remaining() as u64).unwrap();
+    let before = current.memory().work_used();
+    sources[1]
+        .with_entry_in(&query, |entry| {
+            assert_eq!(entry.source().location().node, sibling);
+            assert!(
+                entry
+                    .reading()
+                    .reader()
+                    .memory()
+                    .same_account(current.memory())
+            );
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert!(current.memory().work_used() > before);
 }
 
 #[test]

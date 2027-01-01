@@ -72,7 +72,7 @@ fn retained_sibling_material_outlives_both_visits() {
                 assert_eq!((origin.token, origin.choice), (1, visited));
                 match (visited, choice) {
                     (0, CarriedChoice::Unreadable(timestamp::CarriedCause::Pkix(cause))) => {
-                        assert!(!cause.is_resource())
+                        assert!(!cause.is_resource());
                     }
                     (1, CarriedChoice::Crl(value)) => list = Some(value),
                     (

@@ -1,7 +1,7 @@
 //! Everything a `SignedData` states besides the octets of its content.
 
 use super::{CertificateChoice, catalogue, read_certificates, read_revocations, version_fault};
-use crate::signer::{SignerInfo, required};
+use crate::signer::{FieldsSource, SignerInfo, required};
 use crate::{Error, ErrorCode, Result, oid};
 use structured_asn1::memory::{OwnedVec, Work};
 use structured_asn1::{Element, Encoding, Oid, Parser, Reader, Span, Tag, universal};
@@ -19,6 +19,7 @@ pub struct Metadata<'a> {
     encoding: Encoding,
     depth: u32,
     span: Span,
+    fields_start: u64,
     version: u64,
     required_version: u64,
     algorithms: OwnedVec<AlgorithmIdentifier<'a>>,
@@ -177,6 +178,7 @@ impl<'a> Metadata<'a> {
             encoding: inside.encoding(),
             depth: inside.depth(),
             span,
+            fields_start: prefix.version_element.span().start,
             version: prefix.version,
             required_version,
             algorithms: prefix.algorithms,
@@ -400,6 +402,43 @@ impl<'a> Metadata<'a> {
     #[must_use]
     pub fn signer_set_element(&self) -> Element<'a> {
         self.signer_set
+    }
+
+    /// Original range of every field written before `signerInfos`, from the
+    /// version through the optional certificate and revocation fields.
+    #[must_use]
+    pub fn fields_before_signers(&self) -> Span {
+        Span {
+            start: self.fields_start,
+            length: self.signer_set.span().start - self.fields_start,
+        }
+    }
+
+    /// The written certificate field, opened as the one element it is.
+    #[must_use]
+    pub fn certificate_source(&self) -> Option<FieldsSource<'a>> {
+        self.field_source(self.certificate_set, "signedData.certificates")
+    }
+
+    /// The written revocation field, opened as the one element it is.
+    #[must_use]
+    pub fn revocation_source(&self) -> Option<FieldsSource<'a>> {
+        self.field_source(self.revocation_set, "signedData.crls")
+    }
+
+    fn field_source(
+        &self,
+        written: Option<Field<'a>>,
+        field: &'static str,
+    ) -> Option<FieldsSource<'a>> {
+        written.map(|written| FieldsSource {
+            parser: self.parser,
+            data: written.encoding,
+            base: written.start,
+            encoding: self.encoding,
+            depth: self.depth,
+            field,
+        })
     }
 
     /// Refuses a reader of another parser session.

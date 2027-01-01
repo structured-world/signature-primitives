@@ -107,23 +107,16 @@ impl<'o, 's, W: Work, Q: Work> Output<'o, 's, W, Q> {
             at,
         }
     }
-    pub(super) fn prefix<'m, 'd: 's>(
+    /// Material and signer fields, which every edition places after the content.
+    pub(super) fn signed<'m, 'd: 's>(
         &mut self,
         prepared: &'s Preparation<'m, 'd>,
         view: SignerView<'s, 'd>,
         owner: Node,
         edition: Edition,
         operation: &Reader<'d>,
-    ) -> Result<usize, SelectionError> {
+    ) -> Result<(), SelectionError> {
         let refusal = |cause| resource(self.at, cause);
-        if edition != Edition::Rfc3126 {
-            self.parts
-                .try_push(Part::Current(
-                    prepared.document().message().encap_content_encoding(),
-                ))
-                .map_err(refusal)?;
-        }
-        let payload_at = self.parts.len();
         if edition == Edition::Rfc3126 {
             if let Some((_, bytes)) = view.signed() {
                 self.parts.try_push(Part::Current(bytes)).map_err(refusal)?;
@@ -147,7 +140,7 @@ impl<'o, 's, W: Work, Q: Work> Output<'o, 's, W, Q> {
                 .try_push(Part::Current(view.fields()))
                 .map_err(refusal)?;
         }
-        Ok(payload_at)
+        Ok(())
     }
     pub(super) fn unsigned<'m, 'd: 's>(
         &mut self,

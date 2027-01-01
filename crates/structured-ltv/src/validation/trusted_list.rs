@@ -114,6 +114,10 @@ pub struct Entry<'a> {
 pub struct List<'a> {
     /// Uppercase country code.
     pub country: &'a str,
+    /// Territories for which the caller runs the procedure, as country codes.
+    /// PRO-4.3.4-01 names the EU Member States, GB and UK. Membership changes
+    /// over time, so the caller states it; an empty set admits no publication.
+    pub territories: &'a [&'a str],
     /// Complete service entries.
     pub entries: &'a [Entry<'a>],
 }
@@ -142,7 +146,8 @@ pub struct Duplicates {
 /// Why the procedure stopped, distinct from a work or storage refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    /// Invalid or mismatching national territory.
+    /// Malformed territory, one the caller did not admit, or a mismatch with
+    /// the certificate's country.
     Country,
     /// Missing comparison or issuer identity evidence.
     MissingEvidence(Object),
@@ -199,41 +204,26 @@ fn same_names(a: &[&str], b: &[&str], work: &impl Work) -> Result<bool, MemoryEr
     Ok(true)
 }
 
-fn valid_country(country: &str) -> bool {
-    matches!(
-        country,
-        "AT" | "BE"
-            | "BG"
-            | "HR"
-            | "CY"
-            | "CZ"
-            | "DK"
-            | "EE"
-            | "FI"
-            | "FR"
-            | "DE"
-            | "GR"
-            | "EL"
-            | "HU"
-            | "IE"
-            | "IT"
-            | "LV"
-            | "LT"
-            | "LU"
-            | "MT"
-            | "NL"
-            | "PL"
-            | "PT"
-            | "RO"
-            | "SK"
-            | "SI"
-            | "ES"
-            | "SE"
-            | "GB"
-            | "UK"
-    )
+/// PRO-4.3.4-01: the procedure runs only for an admitted territory. The
+/// inputs table of §4.3.2 requires the list's code in capital letters.
+/// <https://www.etsi.org/deliver/etsi_ts/119600_119699/119615/01.03.01_60/ts_119615v010301p.pdf#page=17>
+fn admitted(list: &List<'_>, work: &impl Work) -> Result<bool, MemoryError> {
+    if !list.country.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        return Ok(false);
+    }
+    let Some(code) = region(list.country) else {
+        return Ok(false);
+    };
+    for territory in list.territories {
+        work.charge_work(1)?;
+        if region(territory) == Some(code) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
+/// The code used by the lists: PRO-4.4.4-01 writes GB as UK and GR as EL.
 fn region(country: &str) -> Option<[u8; 2]> {
     let &[a, b] = country.as_bytes() else {
         return None;
@@ -302,7 +292,7 @@ pub fn services<'a, W: Work>(
         failure: None,
     };
     work.charge_work(1 + list.country.len() as u64)?;
-    if !valid_country(list.country) {
+    if !admitted(list, work)? {
         result.failure = Some(Failure::Country);
         return Ok(result);
     }

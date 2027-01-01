@@ -14,6 +14,7 @@ use structured_ltv::baseline::ArchiveCensus;
 use structured_ltv::timestamp::{Purpose, RequiredToken, TimestampRequirements, TimestampScope};
 
 const FIELD: &str = "cades";
+mod content;
 pub(crate) mod encoding;
 pub(crate) mod proofs;
 pub(crate) mod tokens;
@@ -1005,9 +1006,9 @@ fn root_rules<'m, 'd, W: Work>(
         )?;
     }
     parent
-        .charge(1 + document.message().content().kind().as_bytes().len() as u64)
+        .charge(1 + document.message().content_kind().as_bytes().len() as u64)
         .map_err(|e| Error::encoding(e, FIELD))?;
-    if document.message().content().kind() != oid::DATA {
+    if document.message().content_kind() != oid::DATA {
         finding(
             document,
             document.message().span(),
@@ -1019,7 +1020,7 @@ fn root_rules<'m, 'd, W: Work>(
     binding_findings(
         document,
         signer,
-        structured_cms::binding::Scope::Content(document.message().content().kind()),
+        structured_cms::binding::Scope::Content(document.message().content_kind()),
         parent,
         findings,
     )?;

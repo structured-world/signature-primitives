@@ -1,7 +1,7 @@
 //! Admission of an actual earlier source, separate from current projection.
 
 use super::{
-    ArchiveValue, Edition, FIELD, Framing, HistoricalInput, OriginalSnapshot, Part, SelectionError,
+    ArchiveValue, Edition, FIELD, Framing, OriginalSnapshot, Part, Recipe, SelectionError,
     archive_kind,
 };
 use crate::{
@@ -40,8 +40,15 @@ impl OriginalSnapshot<'_, '_, '_> {
         {
             return Err(SelectionError::PriorNotPreserved);
         }
-        let current = prepared.document().message();
-        let prior = self.prepared.document().message();
+        let current = prepared
+            .document()
+            .require_resident(prepared.document().message().content_span().start)
+            .map_err(SelectionError::Processing)?;
+        let prior = self
+            .prepared
+            .document()
+            .require_resident(self.owner.span().start)
+            .map_err(SelectionError::PriorProcessing)?;
         if !equal(
             current.encap_content_encoding(),
             prior.encap_content_encoding(),
@@ -279,7 +286,7 @@ impl OriginalSnapshot<'_, '_, '_> {
     }
 }
 
-impl<'s, 'd, S> HistoricalInput<'s, '_, 'd, S> {
+impl<'s, 'd> Recipe<'s, '_, 'd> {
     pub(super) fn restore<'om, 'od: 's>(
         mut self,
         snapshot: &'s OriginalSnapshot<'_, 'om, 'od>,

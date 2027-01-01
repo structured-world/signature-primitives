@@ -2,29 +2,16 @@
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 use alloc::{vec, vec::Vec};
-use core::{cell::Cell, convert::Infallible};
 use p256::ecdsa::SigningKey;
 use sha2::{Digest, Sha256};
-use structured_asn1::{Parser, memory::Work};
+use structured_asn1::Parser;
 use structured_cms::{
     oid,
-    stream::{Receiver, Refused, Source},
+    stream::{Receiver, Refused},
 };
 use structured_pkix::{algorithm::digest::Algorithm, temporal::LeapTable};
 use support::*;
 
-struct Detached<'a> {
-    bytes: &'a [u8],
-    passes: Cell<usize>,
-}
-impl Source for Detached<'_> {
-    type Error = Infallible;
-    fn stream<W: Work>(&mut self, receiver: &mut impl Receiver, _: &W) -> Result<(), Self::Error> {
-        self.passes.set(self.passes.get() + 1);
-        receiver.write(self.bytes).unwrap();
-        Ok(())
-    }
-}
 struct Output(Vec<u8>);
 impl Receiver for Output {
     fn write(&mut self, bytes: &[u8]) -> Result<(), Refused> {
@@ -143,23 +130,21 @@ fn eight_hashes_bind_full_fields_duplicate_material_and_date_selected_unsigned_a
         let view = chosen.unwrap();
         let provider = Oracle::new();
         let utc = LeapTable::new(1_735_689_600, 1_893_456_000, &[]).unwrap();
-        let mut detached = Detached {
-            bytes: b"payload",
-            passes: Cell::new(0),
-        };
+        let content = Sha256::digest(b"payload");
+        let content: [&[u8]; 1] = [&content];
         let completed = view
             .components(
                 &provider,
                 &[Algorithm::Sha256],
                 &parent,
-                Some(&mut detached),
+                &content,
                 &utc,
                 &parent.execution(),
             )
             .unwrap();
         let mut output = Output(Vec::new());
         completed
-            .stream::<_, Infallible>(0, &provider, &(), &mut output, &parent.execution())
+            .stream(0, &provider, &(), &mut output, &parent.execution())
             .unwrap();
         let signer = &message.signers()[0];
         let protected = signer.signed_attributes().unwrap().signed_bytes().unwrap();
@@ -197,7 +182,6 @@ fn eight_hashes_bind_full_fields_duplicate_material_and_date_selected_unsigned_a
         .concat();
         assert_eq!(output.0, expected);
         assert_eq!(output.0.len(), 8 * 32);
-        assert_eq!(detached.passes.get(), usize::from(!carried));
         assert_eq!(
             provider.signatures.get(),
             0,
@@ -210,7 +194,7 @@ fn eight_hashes_bind_full_fields_duplicate_material_and_date_selected_unsigned_a
 fn missing_signed_attributes_do_not_invent_an_empty_hs_preimage() {
     // TS101733 §6.5.1 defines Hs over the ORIGINAL signedAttrs encoding.
     // An absent field supplies no such bytes. It must not become H(empty),
-    // and failure must precede detached acquisition or provider state creation.
+    // and failure must precede provider state creation.
     let key = SigningKey::from_bytes((&[2; 32]).into()).unwrap();
     let root_key = SigningKey::from_bytes((&[1; 32]).into()).unwrap();
     let root = certificate("Root", "Root", &root_key, &root_key, false);
@@ -245,16 +229,14 @@ fn missing_signed_attributes_do_not_invent_an_empty_hs_preimage() {
     .unwrap();
     let view = prepared.evidence(0, &parent).unwrap().unwrap();
     let provider = Oracle::new();
-    let mut detached = Detached {
-        bytes: b"payload",
-        passes: Cell::new(0),
-    };
+    let content = Sha256::digest(b"payload");
+    let content: [&[u8]; 1] = [&content];
     let utc = LeapTable::new(1_735_689_600, 1_893_456_000, &[]).unwrap();
     let result = view.components(
         &provider,
         &[Algorithm::Sha256],
         &parent,
-        Some(&mut detached),
+        &content,
         &utc,
         &parent.execution(),
     );
@@ -263,5 +245,4 @@ fn missing_signed_attributes_do_not_invent_an_empty_hs_preimage() {
         "no original signedAttrs means no Hs input"
     );
     assert_eq!(provider.starts.get(), 0);
-    assert_eq!(detached.passes.get(), 0);
 }

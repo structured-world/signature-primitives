@@ -101,15 +101,16 @@ fn certificate_anchor_is_not_an_ess_path_restriction_member() {
     };
     let mut requests = work.vector();
     requests.try_push(plan).unwrap();
-    let checks = DocumentBatch::prepare(
+    let (checks, _) = DocumentBatch::prepare(
         &oracle,
-        &data,
+        data.metadata(),
         requests.into_owned(),
+        &[],
         ContentMode::Carried,
         &parent,
     )
     .unwrap()
-    .run_carried()
+    .run_carried(&data)
     .unwrap();
     let document = Document::new(&data, &parent).unwrap();
     let prepared = Preparation::read(&document, &data.signers()[0], Level::Basic, &parent).unwrap();

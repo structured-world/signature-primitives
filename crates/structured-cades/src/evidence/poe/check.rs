@@ -20,46 +20,54 @@ use structured_asn1::{
 use structured_cms::{
     evidence::{Membership, verify as ers},
     provider::SignatureProvider,
-    stream::Source,
     timestamp::{self as tsp, TokenExtension},
+    verify::ContentDigests,
 };
 use structured_pkix::temporal::{Instant, LeapTable};
 const FIELD: &str = "cades.longTermValidation.check";
 
-type ErsFailure<SE, PE, RE, AE, HE> = ers::VerificationError<
-    InputError<SE, PE>,
-    PE,
-    RE,
-    SelectionError<AE>,
-    HE,
-    ProfileError<PE, Error>,
->;
+type ErsFailure<PE, RE, AE, HE> =
+    ers::VerificationError<InputError<PE>, PE, RE, SelectionError<AE>, HE, ProfileError<PE, Error>>;
 /// Original `PoE`-specific refusal; completed negative facts stay in the report.
 #[derive(Debug)]
-pub enum CheckError<SE, PE, RE, AE, HE> {
+pub enum CheckError<PE, RE, AE, HE> {
     /// Original source/schema/current work refusal or absent optional proof.
     Processing(Error),
+    /// The proof covers the document content, and no completed digests of it
+    /// were supplied. Nothing is known about the proof.
+    MissingContent {
+        /// Original proof attribute.
+        property: crate::source::Node,
+    },
+    /// The completed content digests could not answer for a proof algorithm.
+    Content(tsp::ContentInputError<PE>),
     /// Original carried-information and algorithm preflight failure.
     Plan(ers::PlanError),
     /// Original caller candidate/path discovery failure.
     Authority(AE),
     /// Actual complete ERS execution over the per-algorithm eight-hash source.
-    Record(ErsFailure<SE, PE, RE, AE, HE>),
+    Record(ErsFailure<PE, RE, AE, HE>),
     /// Complete single timestamp check, preserving input/provider/source maps.
-    Timestamp(tsp::ProfileCheckError<InputError<SE, PE>, PE, RE, ProfileError<PE, Error>>),
+    Timestamp(tsp::ProfileCheckError<InputError<PE>, PE, RE, ProfileError<PE, Error>>),
     /// Actual independently executed historical validator refusal.
     Historical(HE),
 }
 
 /// Full original proof result, preserving independent source/provider failures.
-pub type CheckResult<'a, 'm, 'd, 'path, SE, PE, RE, AE, HE> =
-    Result<Checked<'a, 'm, 'd, 'path>, CheckError<SE, PE, RE, AE, HE>>;
+pub type CheckResult<'a, 'm, 'd, 'path, PE, RE, AE, HE> =
+    Result<Checked<'a, 'm, 'd, 'path>, CheckError<PE, RE, AE, HE>>;
 
 impl<'a, 'm, 'd> View<'a, 'm, 'd> {
     /// Verifies the original TS101733 §6.5.1 `PoE`, either a timestamp or an
     /// entire ERS record with BOTH renewal mechanisms. Each algorithm uses its
-    /// own complete eight-hash recipe. Actual content is acquired once, after
-    /// the selected candidate/key and signed ESS profile preflight.
+    /// own complete eight-hash recipe. Hm of a root signature is the digest the
+    /// one pass over the document content completed: nothing is read here,
+    /// wherever the content is. A counter needs no `content`, its Hm covers
+    /// the signature of its parent.
+    ///
+    /// A root proof without `content`, with digests of another message or
+    /// provider instance, or of an algorithm that pass was not asked for, is
+    /// refused before any token check. None of these is a failed proof.
     ///
     /// `poeDate` selects earlier instances only; it cannot establish historical
     /// authority. The callback must establish path/status/algorithm validity at
@@ -67,27 +75,26 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
     /// final proof. Closing ALL other original obligations remains separate.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Actual payload acquisition, current execution, path/provider selection and historical validation are separate contracts."
+        reason = "Completed content, current execution, path/provider selection and historical validation are separate contracts."
     )]
     #[expect(
         clippy::result_large_err,
-        reason = "Original source maps and opaque acquisition/provider/history failures survive allocation refusal inline."
+        reason = "Original source maps and opaque provider/history failures survive allocation refusal inline."
     )]
-    pub fn check_poe<'path, P, PE, A, S, RE, HE>(
+    pub fn check_poe<'path, P, PE, A, RE, HE>(
         &self,
         provider: &P,
         operation: &Reader<'d>,
         authorities: &'path A,
         utc: &LeapTable<'d>,
         reference: Instant,
-        detached: Option<&mut S>,
+        content: Option<&ContentDigests<'_, P>>,
         recognizes: impl FnMut(usize, &TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
         historical: impl FnMut(ers::Historical<'_, '_>, &Execution<'_>) -> Result<ers::Decision, HE>,
-    ) -> CheckResult<'a, 'm, 'd, 'path, S::Error, PE, RE, A::Error, HE>
+    ) -> CheckResult<'a, 'm, 'd, 'path, PE, RE, A::Error, HE>
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
         A: Authorities<'d>,
-        S: Source,
         'd: 'path,
     {
         self.check_poe_with_later(
@@ -96,7 +103,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
             authorities,
             utc,
             reference,
-            detached,
+            content,
             &[],
             recognizes,
             historical,
@@ -119,22 +126,21 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
         clippy::too_many_lines,
         reason = "The two first-read formats share one atomic source/profile/history ledger and return no successful partial report."
     )]
-    pub fn check_poe_with_later<'path, P, PE, A, S, RE, HE>(
+    pub fn check_poe_with_later<'path, P, PE, A, RE, HE>(
         &self,
         provider: &P,
         operation: &Reader<'d>,
         authorities: &'path A,
         utc: &LeapTable<'d>,
         reference: Instant,
-        detached: Option<&mut S>,
+        content: Option<&ContentDigests<'_, P>>,
         later: &[crate::timestamp::historical::Later<'_, 'm, 'd>],
         mut recognizes: impl FnMut(usize, &TokenExtension<'_>, &Execution<'_>) -> Result<bool, RE>,
         mut historical: impl FnMut(ers::Historical<'_, '_>, &Execution<'_>) -> Result<ers::Decision, HE>,
-    ) -> CheckResult<'a, 'm, 'd, 'path, S::Error, PE, RE, A::Error, HE>
+    ) -> CheckResult<'a, 'm, 'd, 'path, PE, RE, A::Error, HE>
     where
         P: for<'scope> SignatureProvider<'scope, Error = PE>,
         A: Authorities<'d>,
-        S: Source,
         'd: 'path,
     {
         let poe = self.poe().ok_or_else(|| {
@@ -189,6 +195,8 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
                 let plan = record.input_plan(operation).map_err(CheckError::Plan)?;
                 self.admit_poe_algorithms(plan.algorithms(), operation)
                     .map_err(CheckError::Processing)?;
+                let content =
+                    self.content_hashes(provider, plan.algorithms(), operation, content)?;
                 let mut slots = work.vector();
                 let mut restrictions = work.vector();
                 slots
@@ -215,7 +223,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
                     algorithms: plan.algorithms(),
                     operation,
                     utc,
-                    detached,
+                    content: &content,
                     ready: None,
                 }];
                 let report = plan
@@ -278,6 +286,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
                     .map_err(|cause| CheckError::Plan(ers::PlanError::Information(cause)))?;
                 self.admit_poe_algorithms(&[algorithm], operation)
                     .map_err(CheckError::Processing)?;
+                let content = self.content_hashes(provider, &[algorithm], operation, content)?;
                 let choice = authorities
                     .select(self.entry.timestamps.start, token, &reader.execution())
                     .map_err(CheckError::Authority)?;
@@ -288,7 +297,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
                     key: target.key(),
                     policy_accuracy: choice.policy_accuracy,
                 };
-                let context = tsp::CheckContext {
+                let inputs = tsp::CheckContext {
                     certificate: selection.certificate,
                     certificate_parent: selection.certificate_parent,
                     key: selection.key,
@@ -305,7 +314,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
                     algorithms: &[algorithm],
                     operation,
                     utc,
-                    detached,
+                    content: &content,
                     ready: None,
                 };
                 let restriction = Cell::new(PathRestriction::Unproven);
@@ -313,7 +322,7 @@ impl<'a, 'm, 'd> View<'a, 'm, 'd> {
                     .check_historical_input_with_profile(
                         provider,
                         &reader,
-                        &context,
+                        &inputs,
                         &mut tsp::RawInput::new(&mut covered),
                         |extension, execution| {
                             recognizes(self.entry.timestamps.start, extension, execution)

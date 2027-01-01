@@ -177,8 +177,9 @@ fn real_root_receipts_and_credential_preflight_cannot_promote_invalid_fields() {
         requests.try_push(plan).unwrap();
         let batch = DocumentBatch::prepare(
             &oracle,
-            &data,
+            data.metadata(),
             requests.into_owned(),
+            &[],
             if mode == 3 {
                 ContentMode::Detached
             } else {
@@ -187,12 +188,12 @@ fn real_root_receipts_and_credential_preflight_cannot_promote_invalid_fields() {
             &parent,
         )
         .unwrap();
-        let checks = if mode == 3 {
+        let (checks, _) = if mode == 3 {
             batch
                 .run_detached(&mut [b"sa".as_slice(), b"mple".as_slice()])
                 .unwrap()
         } else {
-            batch.run_carried().unwrap()
+            batch.run_carried(&data).unwrap()
         };
         let document = Document::new(&data, &parent).unwrap();
         let prepared = Preparation::read(&document, selected, Level::Basic, &parent).unwrap();

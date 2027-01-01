@@ -63,9 +63,27 @@ impl<'a, P: SignatureProvider<'a>> Completed<'a, P> {
     pub fn raw(&self) -> &[SignatureAnswer] {
         &self.raw
     }
+
+    pub(crate) fn into_digests(self) -> DigestMemo<'a, P> {
+        self.digests
+    }
 }
 
 impl<'a, P: SignatureProvider<'a>> PayloadBatch<'a, P> {
+    /// Whether no state wants the source.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.digests.is_empty() && self.raw.is_empty()
+    }
+
+    /// Completes an empty batch without acquiring a source nobody reads.
+    pub(crate) fn unread<SE, W: Work>(
+        self,
+        execution: &W,
+    ) -> Result<Completed<'a, P>, PassError<SE, P::Error>> {
+        debug_assert!(self.is_empty());
+        self.finish(execution.vector(), execution.vector(), execution)
+    }
+
     /// Initializes raw challenges before source I/O, without retaining Work.
     ///
     /// No identity/state cloning, provider switching or prehash substitution

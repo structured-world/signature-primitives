@@ -23,7 +23,9 @@ mod coverage;
 mod poe;
 mod record;
 pub use closure::{Closure, ClosureError, History as PreservationHistory, close_preservation};
-pub use cms_object::{CmsObject, CmsSnapshot, ObjectError, SnapshotError};
+pub use cms_object::{
+    CmsObject, CmsSnapshot, ObjectError, RangedCmsObject, RangedObjectError, SnapshotError,
+};
 pub use coverage::{Archive as RecordArchive, CoverageError as RecordCoverageError};
 pub use poe::{
     CheckError as PoeCheckError, CheckResult as PoeCheckResult, InputError as PoeInputError,

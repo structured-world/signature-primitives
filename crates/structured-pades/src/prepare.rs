@@ -288,7 +288,7 @@ impl<'p, 'm, 'd, 'a, 's, D: Copy + Eq, G: Copy + Eq> Preparation<'p, 'm, 'd, 'a,
         let pdf = PrepareError::Pdf;
         let message = cms.document().message();
         container
-            .require(message, parent)
+            .require_document(cms.document(), parent)
             .map_err(|cause| pdf(cause.into()))?;
         message
             .require_session(parent, "pades")
@@ -317,7 +317,7 @@ impl<'p, 'm, 'd, 'a, 's, D: Copy + Eq, G: Copy + Eq> Preparation<'p, 'm, 'd, 'a,
         {
             record(Rule::Signature, location)?;
         }
-        if message.signers().len() != 1 || !message.content().is_detached() {
+        if message.signers().len() != 1 || !message.is_detached() {
             record(Rule::Signature, signature.contents())?;
         }
         let placement = Self::read_placement(document, signature, &work, &mut record).await?;

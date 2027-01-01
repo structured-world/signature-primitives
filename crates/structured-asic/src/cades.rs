@@ -8,6 +8,7 @@ use crate::{
 };
 use structured_asn1::{
     Reader,
+    digest::Digest,
     memory::{OwnedVec, Work},
     range::RangeSource,
 };
@@ -15,9 +16,14 @@ use structured_cms::{
     SignedData,
     prepare::ResolvedSigner,
     provider::SignatureProvider,
-    verify::{CheckError, Checked, ContentMode, DocumentBatch, DocumentChecks, PassError},
+    verify::{
+        CheckError, Checked, ContentDigests, ContentMode, DocumentBatch, DocumentChecks, PassError,
+    },
 };
-use structured_pkix::{Certificate, algorithm::digest::AsnDigest};
+use structured_pkix::{
+    Certificate,
+    algorithm::digest::{Algorithm, AsnDigest},
+};
 
 /// Original resolved requests, without inventing an independent dispatcher.
 pub struct Challenge<'a, P: SignatureProvider<'a>> {
@@ -29,6 +35,9 @@ pub struct Challenge<'a, P: SignatureProvider<'a>> {
     pub provider: &'a P,
     /// Existing common resolver's requests, moved without state cloning.
     pub requests: OwnedVec<ResolvedSigner<'a, P>>,
+    /// Content digests the time-stamps of this message need, completed by the
+    /// same payload pass.
+    pub digests: &'a [Algorithm],
 }
 
 /// Format framing and common/provider failures retain their independent cause.
@@ -52,18 +61,32 @@ pub enum Error<SE, PE, D, G> {
 pub struct Checks<'a, 'v, 's, S: RangeSource> {
     content: &'a Content<'v, 's, S>,
     payload: MemberId<S::Document, S::Generation>,
+    message: &'a SignedData<'a>,
     inner: DocumentChecks<'a>,
 }
+
+/// Signature facts and content digests of one complete payload pass.
+pub type CheckResult<'a, 'v, 's, S, P> = Result<
+    (Checks<'a, 'v, 's, S>, ContentDigests<'a, P>),
+    Error<
+        <S as RangeSource>::Error,
+        <P as Digest<'a>>::Error,
+        <S as RangeSource>::Document,
+        <S as RangeSource>::Generation,
+    >,
+>;
 
 impl<'v, 's, S: RangeSource> Content<'v, 's, S> {
     /// Validates both member/session identities and payload framing BEFORE
     /// initializing provider states, then drives the existing CMS batch with
     /// the sealed original member stream. Negative signer answers are retained.
+    /// The returned [`ContentDigests`] answers the common time-stamp checks, so
+    /// the payload is not read again.
     pub async fn check_cades<'a, P: SignatureProvider<'a>>(
         &'a self,
         challenge: Challenge<'a, P>,
         payload: &impl Payload<'v, 's, S>,
-    ) -> Result<Checks<'a, 'v, 's, S>, Error<S::Error, P::Error, S::Document, S::Generation>> {
+    ) -> CheckResult<'a, 'v, 's, S, P> {
         let execution = challenge.parent.execution();
         self.require(challenge.message, challenge.parent, &execution)
             .map_err(Error::Archive)?;
@@ -99,13 +122,14 @@ impl<'v, 's, S: RangeSource> Content<'v, 's, S> {
         let mut source = payload.source(&execution).map_err(Error::Source)?;
         let batch = DocumentBatch::prepare(
             challenge.provider,
-            challenge.message,
+            challenge.message.metadata(),
             challenge.requests,
+            challenge.digests,
             ContentMode::Detached,
             challenge.parent,
         )
         .map_err(Error::Prepare)?;
-        let checks = batch
+        let (checks, digests) = batch
             .run_detached_async(&mut source)
             .await
             .map_err(Error::Pass)?;
@@ -113,11 +137,15 @@ impl<'v, 's, S: RangeSource> Content<'v, 's, S> {
             .archive()
             .admit(&execution, self.enclosure())
             .map_err(Error::Archive)?;
-        Ok(Checks {
-            content: self,
-            payload: payload.member().id(),
-            inner: checks,
-        })
+        Ok((
+            Checks {
+                content: self,
+                payload: payload.member().id(),
+                message: challenge.message,
+                inner: checks,
+            },
+            digests,
+        ))
     }
 }
 
@@ -166,7 +194,7 @@ impl<'a, 'v, 's, S: RangeSource> Checks<'a, 'v, 's, S> {
     {
         let execution = parent.execution();
         self.content
-            .require(self.inner.message(), parent, &execution)
+            .require(self.message, parent, &execution)
             .map_err(BindError::Archive)?;
         let inner = structured_cades::basic::bind(
             prepared,

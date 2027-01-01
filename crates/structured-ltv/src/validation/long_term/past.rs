@@ -244,11 +244,18 @@ fn choose<'a, W: Work>(
         return Ok(None);
     }
     work.charge_work(8)?;
+    Ok(join(&selected, horizon))
+}
+
+fn join<'a>(
+    selected: &[Option<RecordChoice<'a>>; 8],
+    horizon: Horizon,
+) -> Option<RecordChoice<'a>> {
     let mut clear = true;
     let mut issuer_poe = true;
     let mut limit = horizon;
     let mut revoked: Option<RecordChoice<'_>> = None;
-    for choice in selected {
+    for &choice in selected {
         let Some(choice) = choice else {
             clear = false;
             continue;
@@ -272,16 +279,16 @@ fn choose<'a, W: Work>(
         issuer_poe &= choice.issuer_poe;
     }
     if let Some(revoked) = revoked {
-        return Ok(Some(revoked));
+        return Some(revoked);
     }
     if !clear {
-        return Ok(None);
+        return None;
     }
-    Ok(selected[0].map(|choice| RecordChoice {
+    selected[0].map(|choice| RecordChoice {
         horizon: limit,
         issuer_poe,
         ..choice
-    }))
+    })
 }
 
 fn slide_crypto<W: Work>(
@@ -642,21 +649,34 @@ pub(super) fn signature<W: Work>(
     let Some(best) = best.filter(|_| by_horizon) else {
         return Ok(report);
     };
-    let validity = signature.validity;
-    report.decision = match sub {
-        Sub::RevokedCaNoPoe => {
-            if let Some(path) = evidence
-                && ca_revocation_proof(path, &check)?
-            {
-                if validity.contains(best) {
-                    clear
-                } else {
-                    Decision::Finding(Sub::OutOfBoundsNotRevoked)
-                }
+    if sub == Sub::RevokedCaNoPoe {
+        if let Some(path) = evidence
+            && ca_revocation_proof(path, &check)?
+        {
+            report.decision = if signature.validity.contains(best) {
+                clear
             } else {
-                current
-            }
+                Decision::Finding(Sub::OutOfBoundsNotRevoked)
+            };
         }
+        return Ok(report);
+    }
+    report.decision = recover_at_time(sub, retry, signature.validity, best, clear);
+    if report.decision != Decision::Finding(Sub::TryLater) {
+        report.retry_at = None;
+    }
+    Ok(report)
+}
+
+fn recover_at_time(
+    sub: Sub,
+    retry: RetryCause<'_>,
+    validity: super::Validity,
+    best: Instant,
+    clear: Decision,
+) -> Decision {
+    let current = Decision::Finding(sub);
+    match sub {
         Sub::NoCertificateChainFoundNoPoe
         | Sub::RevokedNoPoe
         | Sub::RevocationOutOfBoundsNoPoe
@@ -682,9 +702,5 @@ pub(super) fn signature<W: Work>(
             }
         }
         _ => current,
-    };
-    if report.decision != Decision::Finding(Sub::TryLater) {
-        report.retry_at = None;
     }
-    Ok(report)
 }

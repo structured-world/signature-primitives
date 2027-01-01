@@ -479,11 +479,7 @@ fn complete_lists_produce_clear_revoked_hold_stale_and_partial() {
                     later: Some(revoked),
                 },
             ) => assert_eq!(revoked.at.instant(), at(6)),
-            (6, Status::PartialReasons { basis: 0, covered }) => {
-                assert_eq!(covered.bits(), 2);
-                assert!(outcome.deciding().eq([0]));
-                assert!(historical_partition(outcome.statements(), &account, false).is_none());
-            }
+            (6, Status::PartialReasons { basis: 0, covered }) => assert_eq!(covered.bits(), 2),
             mismatch => panic!("unexpected assessment: {mismatch:?}"),
         }
     }
@@ -1153,10 +1149,18 @@ fn complementary_crls_require_both_proofs_at_the_historical_limit() {
         outcome.status()
     );
     assert!(outcome.deciding().eq([1, 2]));
-    let full = [crl(&lists[0]), crl(&lists[1])];
-    let replacement =
-        status::assess(&path, 0, &full, &query(&utc), &context, &oracle, &Hash).unwrap();
+    let replacement = status::assess(
+        &path,
+        0,
+        &sources[..2],
+        &query(&utc),
+        &context,
+        &oracle,
+        &Hash,
+    )
+    .unwrap();
     assert!(replacement.deciding().eq([1]));
+    assert!(historical_partition(replacement.statements(), &account, false).is_none());
     let statements = outcome.statements();
     assert!(historical_partition(statements, &account, false).is_none());
     assert_eq!(

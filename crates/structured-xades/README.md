@@ -294,6 +294,10 @@ and downstream interoperability remain separate from this package's mechanisms.
    finished digest. `reference_presence` checks conditional incorporation against
    the complete original token/counter census; unavailable methods and
    identifier-only references remain unproven rather than becoming missing values.
+   For inspection, `TokenView::inspect_material_in` visits original choices
+   individually, preserving malformed entries and readable siblings. A
+   malformed basic OCSP body retains the envelope and the payload error.
+   Use `material_in` for the complete catalogue required by reference checks.
    External parsed certificates, CRLs and whole OCSP responses can be compared
    through `compare_reference_target` without manufacturing XML copies.
    `check_root_certificate_references` covers the actual root CA/anchor path and

@@ -21,6 +21,10 @@ pub(super) struct Proofs<W: Work> {
 }
 
 impl<W: Work> Proofs<W> {
+    pub(super) fn now(&self) -> Instant {
+        self.now
+    }
+
     pub(super) fn new(count: usize, now: Instant, work: &W) -> Result<Self, Error> {
         work.charge_work(count as u64)?;
         let mut entries = work.vector();

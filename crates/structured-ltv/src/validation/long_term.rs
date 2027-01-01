@@ -11,7 +11,10 @@ use super::{
     Basis, Facts, Hash, Indication, Material, Outcome, Requirements, Retry, SubIndication,
 };
 use structured_asn1::memory::{MemoryError, OwnedVec, Work};
-use structured_pkix::{crl::Reason, temporal::Instant};
+use structured_pkix::{
+    crl::{Reason, Reasons},
+    temporal::Instant,
+};
 
 /// An original object in the operation's single, dense catalogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +155,16 @@ pub enum Revocation {
     },
 }
 
+/// Separate issuer paths evaluated against the proofs available to this
+/// particular certificate check, including accepted earlier processing steps.
+#[derive(Debug, Clone, Copy)]
+pub struct Delegated<'a> {
+    /// Historical candidates for the exact issuer of this object.
+    pub candidates: &'a [Candidate<'a>],
+    /// Selected historical validity model.
+    pub model: ValidityModel,
+}
+
 /// Historical dependencies of the complete CRL used with a delta CRL.
 #[derive(Debug, Clone, Copy)]
 pub struct BaseCrl<'a> {
@@ -163,8 +176,8 @@ pub struct BaseCrl<'a> {
     pub issuer_validity: Validity,
     /// Signature mechanisms of the complete CRL.
     pub crypto: &'a [CryptoObject],
-    /// Historical limit of a separately validated base issuer path.
-    pub delegated: Option<Horizon>,
+    /// Separate issuer paths for the complete list, if required.
+    pub delegated: Option<Delegated<'a>>,
 }
 
 /// Revocation evidence already authenticated and applicable to its target.
@@ -186,11 +199,14 @@ pub struct RevocationData<'a> {
     pub fresh_before: Option<Instant>,
     /// The recorded finding.
     pub status: Revocation,
+    /// Authenticated reason coverage of this status, after applying any
+    /// delta. A complete answer or applicable OCSP response covers all reasons.
+    pub reasons: Reasons,
     /// Signature mechanisms for this revocation data.
     pub crypto: &'a [CryptoObject],
-    /// Historical limit for a separately validated delegated issuer chain.
+    /// Separate issuer paths for this revocation object.
     /// Absent when the issuer is validated by the same path.
-    pub delegated: Option<Horizon>,
+    pub delegated: Option<Delegated<'a>>,
 }
 
 /// One non-anchor certificate, in issuer-to-target path order.
@@ -285,12 +301,20 @@ pub struct Signature<'a> {
     pub candidates: &'a [Candidate<'a>],
     /// The selected validity model.
     pub model: ValidityModel,
+    /// Evidence in the original current path order, independent of the
+    /// historical candidate order. Use `None` where no history is available.
+    pub current: &'a [Option<PathEvidence<'a>>],
+    /// Records containing the mechanisms concerned by a crypto failure.
+    pub affected_crypto: &'a [CryptoObject],
+}
+
+/// Evidence for the particular path named by a current finding.
+#[derive(Debug, Clone, Copy)]
+pub struct PathEvidence<'a> {
     /// Timing of a revoked CA when the current finding names it.
     pub revoked_ca_at: Option<Instant>,
     /// Recorded target evidence for the current chain, where available.
     pub revocations: &'a [RevocationData<'a>],
-    /// Records containing the mechanisms concerned by a crypto failure.
-    pub affected_crypto: &'a [CryptoObject],
     /// Cause of the supplied try-later finding.
     pub retry: RetryCause<'a>,
 }
@@ -308,6 +332,8 @@ pub struct Timestamp<'a> {
     pub imprint: Hash,
     /// Clause 5.4 result established by the producer.
     pub current: Decision,
+    /// Original path index of that result, where one was selected.
+    pub current_path: Option<usize>,
     /// Past signature inputs when a recoverable timestamp finding is reported.
     pub past: Option<Signature<'a>>,
     /// Signature mechanisms for the clause 5.2.8 check after historical recovery.
@@ -386,6 +412,8 @@ pub struct TimestampAnswer {
     pub index: usize,
     /// The supplied current result.
     pub current: Decision,
+    /// Original path of the supplied current decision.
+    pub current_path: Option<usize>,
     /// Historical result, if invoked.
     pub past: Option<PastSignature>,
     /// Final attribute result, including imprint reliability or acceptance.
@@ -493,6 +521,7 @@ fn process_timestamp<W: Work>(
     let mut answer = TimestampAnswer {
         index,
         current: timestamp.current,
+        current_path: timestamp.current_path,
         past: None,
         decision: timestamp.current,
         missing_proof: None,
@@ -501,7 +530,14 @@ fn process_timestamp<W: Work>(
         && retry_timestamp(sub)
         && let Some(signature) = timestamp.past
     {
-        let historical = past::signature(&signature, timestamp.current, now, proofs, crypto, work)?;
+        let historical = past::signature(
+            &signature,
+            timestamp.current,
+            timestamp.current_path,
+            proofs,
+            crypto,
+            work,
+        )?;
         answer.past = Some(historical);
         answer.decision = historical.decision;
         if answer.decision == Decision::Passed {
@@ -546,8 +582,57 @@ pub struct PastInputs<'a> {
     pub now: Instant,
     /// Current-time indication of this signature or timestamp.
     pub current: Decision,
+    /// Original path index of the current result, where one was selected.
+    pub current_path: Option<usize>,
     /// Exact historical facts for this signature.
     pub signature: Signature<'a>,
+}
+
+/// Historical certificate inputs for EN 319 102-1 §5.6.2.2, including
+/// separately authenticated revocation issuers. All ordinals belong to
+/// the same original object catalogue.
+#[derive(Debug, Clone, Copy)]
+pub struct PastCertificateInputs<'a> {
+    /// Size of the original object catalogue.
+    pub object_count: usize,
+    /// Established proofs for the original objects.
+    pub proofs: &'a [Proof],
+    /// Current validation time.
+    pub now: Instant,
+    /// Candidate paths for this certificate.
+    pub candidates: &'a [Candidate<'a>],
+    /// Selected historical validity model.
+    pub model: ValidityModel,
+}
+
+/// Compute the historical certificate limit independently of a signature.
+/// Use the passed limit for a separately validated issuer. A finding
+/// cannot authorize the issuer or be substituted for an absent limit.
+///
+/// # Errors
+/// Returns invalid proof inputs or the original resource refusal.
+pub fn validate_past_certificate<W: Work>(
+    input: &PastCertificateInputs<'_>,
+    requirements: &Requirements<'_>,
+    work: &W,
+) -> Result<PastCertificate, Error> {
+    let proofs = proof_store(input.object_count, input.now, input.proofs, work)?;
+    let crypto = poe::Crypto::new(&requirements.crypto, work)?;
+    past::certificate(input.candidates, input.model, &proofs, &crypto, work)
+        .map(|(certificate, _)| certificate)
+}
+
+fn proof_store<W: Work>(
+    count: usize,
+    now: Instant,
+    input: &[Proof],
+    work: &W,
+) -> Result<poe::Proofs<W>, Error> {
+    let mut proofs = poe::Proofs::new(count, now, work)?;
+    for proof in input {
+        proofs.add(*proof, work)?;
+    }
+    Ok(proofs)
 }
 
 /// Perform clause 5.6.2.4 with caller-supplied historical proof facts.
@@ -557,15 +642,12 @@ pub fn validate_past_signature<W: Work>(
     requirements: &Requirements<'_>,
     work: &W,
 ) -> Result<PastSignature, Error> {
-    let mut proofs = poe::Proofs::new(input.object_count, input.now, work)?;
-    for proof in input.proofs {
-        proofs.add(*proof, work)?;
-    }
+    let proofs = proof_store(input.object_count, input.now, input.proofs, work)?;
     let crypto = poe::Crypto::new(&requirements.crypto, work)?;
     past::signature(
         &input.signature,
         input.current,
-        input.now,
+        input.current_path,
         &proofs,
         &crypto,
         work,
@@ -685,7 +767,14 @@ pub fn validate<W: Work>(
         }
         _ => decision,
     };
-    let past = past::signature(&inputs.signature, past_input, now, &proofs, &crypto, work)?;
+    let past = past::signature(
+        &inputs.signature,
+        past_input,
+        current.path,
+        &proofs,
+        &crypto,
+        work,
+    )?;
     report.past = Some(past);
     report.decision = past.decision;
     report.stage = Stage::PastSignature;

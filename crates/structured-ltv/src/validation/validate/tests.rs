@@ -82,6 +82,8 @@ const CERTIFICATE: [Material; 1] = [SHA256_RSA4096];
 const GOOD: Path<'static> = Path {
     chain: Chain::Valid,
     anchor: RECOGNIZED,
+    signer_revocation: NOT_REVOKED,
+    expiry_evidence: ExpiryEvidence::CaAssuranceAtSigning,
     authorities: &[],
     materials: &CERTIFICATE,
     revocation_issuers: &[],
@@ -104,8 +106,6 @@ fn facts() -> Facts<'static> {
         signer: Some(Signer {
             not_before: day(2025, 1, 1),
             not_after: day(2027, 12, 31),
-            revocation: NOT_REVOKED,
-            expiry_evidence: ExpiryEvidence::CaAssuranceAtSigning,
         }),
         references: &INTACT,
         value: Value::Verified,
@@ -294,8 +294,14 @@ fn admission_covers_nested_constraints_and_path_fanout() {
 /// math and its timestamp hold. It must not turn into `TRY_LATER` or success.
 #[test]
 fn a_never_issued_signer_has_an_explicit_nonretryable_result() {
-    let mut input = facts();
-    input.signer.as_mut().unwrap().revocation = Status::NotIssued { basis: 0 };
+    let paths = [Path {
+        signer_revocation: Status::NotIssued { basis: 0 },
+        ..GOOD
+    }];
+    let input = Facts {
+        paths: &paths,
+        ..facts()
+    };
     let outcome = run(&input);
     let expected = SubIndication::Custom(Custom::CertificateNotIssued);
     assert_eq!(outcome.indication, Indication::Indeterminate);
@@ -624,13 +630,13 @@ fn past_freshness_and_suspension_recover_only_before_their_bound() {
     ] {
         let paths = [Path {
             revocation_retry: Some(retry),
+            signer_revocation: status,
             ..GOOD
         }];
         let mut input = Facts {
             paths: &paths,
             ..facts()
         };
-        input.signer.as_mut().unwrap().revocation = status;
         let recovered = run(&input);
         assert_eq!(recovered.indication, Indication::TotalPassed);
         assert_eq!(recovered.path, Some(0));
@@ -774,13 +780,13 @@ fn ca_recovery_does_not_clear_earlier_signer_revocation() {
     let authorities = [revoked_at(When::NotProvablyAfter, b"\x17\x0d260701000000Z")];
     let paths = [Path {
         authorities: &authorities,
+        signer_revocation: revoked(When::NotProvablyAfter),
         ..GOOD
     }];
-    let mut input = Facts {
+    let input = Facts {
         paths: &paths,
         ..facts()
     };
-    input.signer.as_mut().unwrap().revocation = revoked(When::NotProvablyAfter);
     let outcome = run(&input);
     assert_eq!(outcome.sub, Some(SubIndication::RevokedNoPoe));
     assert_eq!(outcome.basis, Some(Basis::SignerRevocation));
@@ -795,12 +801,13 @@ fn temporal_recovery_enforces_deferred_chain_constraints_and_issuer_validity() {
     else {
         unreachable!();
     };
-    input.signer.as_mut().unwrap().revocation = Status::NotRevoked {
+    let signer_revocation = Status::NotRevoked {
         basis: 0,
         later: Some(revoked),
     };
     let paths = [Path {
         chain: Chain::ConstraintsFailure,
+        signer_revocation,
         ..GOOD
     }];
     input.paths = &paths;
@@ -814,6 +821,7 @@ fn temporal_recovery_enforces_deferred_chain_constraints_and_issuer_validity() {
     }];
     let paths = [Path {
         revocation_issuers: &issuers,
+        signer_revocation,
         ..GOOD
     }];
     input.paths = &paths;
@@ -1080,7 +1088,11 @@ fn basic_validation_reports_out_of_bounds_before_issuance() {
     assert_eq!(outcome.process, Process::Basic);
     assert_eq!(outcome.indication, Indication::Indeterminate);
     assert_eq!(outcome.sub, Some(SubIndication::OutOfBoundsNotRevoked));
-    input.signer.as_mut().unwrap().revocation = Status::NoEvidence;
+    let missing = [Path {
+        signer_revocation: Status::NoEvidence,
+        ..GOOD
+    }];
+    input.paths = &missing;
     assert_eq!(
         run(&input).sub,
         Some(SubIndication::CertificateChainGeneralFailure)
@@ -1092,16 +1104,20 @@ fn direct_trust_still_requires_signature_verification_and_falls_through_at_sunse
     // EN 319 102-1 §5.2.6.4 step 1 only substitutes for certificate validation.
     let direct = Path {
         chain: Chain::DirectTrust,
+        signer_revocation: Status::NoEvidence,
         ..GOOD
     };
-    let paths = [GOOD, direct];
+    let missing = Path {
+        signer_revocation: Status::NoEvidence,
+        ..GOOD
+    };
+    let paths = [missing, direct];
     let mut input = Facts {
         paths: &paths,
         ..facts()
     };
     let signer = input.signer.as_mut().unwrap();
     signer.not_after = day(2025, 12, 31);
-    signer.revocation = Status::NoEvidence;
     assert_eq!(run(&input).indication, Indication::TotalPassed);
     assert_eq!(run(&input).path, Some(1));
     input.value = Value::Mismatch;
@@ -1205,10 +1221,18 @@ fn expiry_is_judged_at_best_signature_time() {
     facts.time.before = None;
     assert_eq!(sub(&facts), Some("OUT_OF_BOUNDS_NOT_REVOKED"));
 
-    facts.signer.as_mut().unwrap().expiry_evidence = ExpiryEvidence::Unestablished;
+    let incomplete = [Path {
+        expiry_evidence: ExpiryEvidence::Unestablished,
+        ..GOOD
+    }];
+    facts.paths = &incomplete;
     assert_eq!(sub(&facts), Some("OUT_OF_BOUNDS_NO_POE"));
 
-    facts.signer.as_mut().unwrap().revocation = Status::NoEvidence;
+    let missing = [Path {
+        signer_revocation: Status::NoEvidence,
+        ..incomplete[0]
+    }];
+    facts.paths = &missing;
     assert_eq!(sub(&facts), Some("CERTIFICATE_CHAIN_GENERAL_FAILURE"));
 
     let mut facts = self::facts();
@@ -1227,23 +1251,35 @@ fn expiry_is_judged_at_best_signature_time() {
 #[test]
 fn a_revocation_is_judged_against_best_signature_time() {
     let mut facts = facts();
-    let signer = facts.signer.as_mut().unwrap();
-    signer.revocation = Status::NotRevoked {
+    let later = Status::NotRevoked {
         basis: 0,
         later: match revoked_at(When::NotProvablyAfter, b"\x17\x0d260701000000Z") {
             Status::Revoked { revoked, .. } => Some(revoked),
             _ => unreachable!(),
         },
     };
+    let paths = [Path {
+        signer_revocation: later,
+        ..GOOD
+    }];
+    facts.paths = &paths;
     assert_eq!(run(&facts).indication, Indication::TotalPassed);
 
-    facts.signer.as_mut().unwrap().revocation = revoked(When::NotProvablyAfter);
+    let paths = [Path {
+        signer_revocation: revoked(When::NotProvablyAfter),
+        ..GOOD
+    }];
+    facts.paths = &paths;
     let outcome = run(&facts);
     assert_eq!(outcome.indication, Indication::Indeterminate);
     assert_eq!(outcome.sub, Some(SubIndication::RevokedNoPoe));
     assert_eq!(outcome.basis, Some(Basis::SignerRevocation));
 
-    facts.signer.as_mut().unwrap().revocation = revoked(When::Before);
+    let paths = [Path {
+        signer_revocation: revoked(When::Before),
+        ..GOOD
+    }];
+    facts.paths = &paths;
     facts.content_timestamp = Some(day(2026, 5, 1));
     let outcome = run(&facts);
     assert_eq!(outcome.indication, Indication::TotalFailed);
@@ -1283,8 +1319,14 @@ fn undecided_revocation_is_indeterminate_and_says_why() {
         ),
     ];
     for (status, token, custom) in cases {
-        let mut facts = facts();
-        facts.signer.as_mut().unwrap().revocation = status;
+        let paths = [Path {
+            signer_revocation: status,
+            ..GOOD
+        }];
+        let facts = Facts {
+            paths: &paths,
+            ..facts()
+        };
         let outcome = run(&facts);
         assert_eq!(outcome.indication, Indication::Indeterminate, "{status:?}");
         assert_eq!(outcome.sub.map(SubIndication::as_str), Some(token));
@@ -1334,13 +1376,65 @@ fn retry_unresolved_signer_before_issuer_validity() {
             Custom::RevocationHeldOrRevoked,
         ),
     ] {
-        let mut input = facts();
-        input.paths = &paths;
-        input.signer.as_mut().unwrap().revocation = status;
+        let paths = paths.map(|path| Path {
+            signer_revocation: status,
+            ..path
+        });
+        let input = Facts {
+            paths: &paths,
+            ..facts()
+        };
         let result = run(&input);
         assert_eq!(result.path, Some(1), "{status:?}");
         assert_eq!(result.sub, Some(SubIndication::Custom(reason)));
     }
+}
+
+#[test]
+fn selection_uses_only_the_deciding_paths_status_and_expiry_evidence() {
+    // EN 319 102-1 §5.2.6.4 steps 4 and 7. A failed candidate's
+    // post-expiry evidence must not make the second candidate pass.
+    let paths = [
+        Path {
+            signer_revocation: Status::Unknown { basis: 0 },
+            ..GOOD
+        },
+        Path {
+            expiry_evidence: ExpiryEvidence::Unestablished,
+            ..GOOD
+        },
+    ];
+    let input = Facts {
+        paths: &paths,
+        time: Time {
+            before: None,
+            after: None,
+        },
+        now: day(2030, 1, 1),
+        signature_timestamp: false,
+        ..facts()
+    };
+    let result = run(&input);
+    assert_eq!(result.path, Some(1));
+    assert_eq!(result.axes.revocation, Some(NOT_REVOKED));
+    assert_eq!(result.sub, Some(SubIndication::OutOfBoundsNoPoe));
+    let first = Path {
+        signer_revocation: Status::OnHold { basis: 0 },
+        ..GOOD
+    };
+    let result = run(&Facts {
+        paths: &[first, GOOD],
+        ..input
+    });
+    assert_eq!(result.path, Some(0));
+    assert_eq!(result.axes.revocation, Some(first.signer_revocation));
+    assert_eq!(result.sub, Some(SubIndication::TryLater));
+    let result = run(&Facts {
+        paths: &[],
+        ..input
+    });
+    assert_eq!(result.path, None);
+    assert_eq!(result.axes.revocation, None);
 }
 
 /// 5.2.6.4: each way a chain can fall short has its sub-indication and
@@ -1483,8 +1577,6 @@ fn a_sha1_signature_needs_proof_it_existed_before_2012_08() {
     facts.signer = Some(Signer {
         not_before: day(2010, 1, 1),
         not_after: day(2012, 1, 1),
-        revocation: NOT_REVOKED,
-        expiry_evidence: ExpiryEvidence::CaAssuranceAtSigning,
     });
     facts.time.before = Some(day(2011, 3, 1));
     assert_eq!(run(&facts).indication, Indication::TotalPassed);
@@ -1537,6 +1629,10 @@ fn signer_revocation_precedes_later_path_constraints() {
             (Status::OnHold { basis: 0 }, SubIndication::TryLater),
         ] {
             let mut facts = facts();
+            let paths = [Path {
+                signer_revocation: status,
+                ..paths[0]
+            }];
             facts.paths = &paths;
             facts.now = day(2027, 6, 1);
             facts.time.after = Some(day(2026, 5, 1));
@@ -1551,7 +1647,6 @@ fn signer_revocation_precedes_later_path_constraints() {
             } else {
                 None
             };
-            facts.signer.as_mut().unwrap().revocation = status;
             let outcome = run(&facts);
             assert_eq!(outcome.sub, Some(expected), "{chain:?}, {status:?}");
             assert_eq!(outcome.basis, Some(Basis::SignerRevocation));
@@ -1566,7 +1661,11 @@ fn signer_revocation_precedes_later_path_constraints() {
 fn signer_hold_precedes_signer_expiry() {
     let mut facts = facts();
     facts.now = day(2028, 10, 1);
-    facts.signer.as_mut().unwrap().revocation = Status::OnHold { basis: 0 };
+    let paths = [Path {
+        signer_revocation: Status::OnHold { basis: 0 },
+        ..GOOD
+    }];
+    facts.paths = &paths;
     facts.time.after = Some(day(2028, 1, 1));
     facts.time.before = Some(day(2028, 6, 1));
     let outcome = run(&facts);
@@ -1974,13 +2073,16 @@ fn more_validation_data_never_overturns_a_determinate_result() {
     let nows = [day(2026, 10, 19), day(2030, 1, 1)];
     let mut checked = 0usize;
     for revocation in revocations {
+        let candidates = candidates.map(|path| Path {
+            signer_revocation: revocation,
+            ..path
+        });
         for time in times {
             for value in values {
                 for now in nows {
                     for first in 0..candidates.len() {
                         let base = [candidates[first]];
                         let mut facts = facts();
-                        facts.signer.as_mut().unwrap().revocation = revocation;
                         facts.time = time;
                         facts.value = value;
                         facts.now = now;

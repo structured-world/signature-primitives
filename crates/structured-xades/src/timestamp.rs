@@ -34,16 +34,37 @@ pub use extended::{ExtendedKind, ReferenceSyntax, read_extended};
 pub(crate) mod profile;
 mod selection;
 pub(crate) mod tokens;
-pub use material::{Carried, CarriedCause, CarriedError, CarriedMaterial, OtherCarried};
+pub use material::{
+    Carried, CarriedCause, CarriedChoice, CarriedError, CarriedMaterial, OtherCarried,
+};
 pub use profile::{DigestError, DigestUse};
 pub use selection::{
     RequirementError, RequirementResult, TimestampSelection, extended_requirements, requirements,
     requirements_with_counters,
 };
 pub use tokens::{
-    EncodingConformance, TokenEntry, TokenPipelineError, TokenPipelineResult, TokenProfile,
-    TokenReading, TokenSource, TokenView, with_counter_tokens, with_extended_tokens, with_tokens,
+    EncodingConformance, Property, TokenEntry, TokenInspection, TokenPipelineError,
+    TokenPipelineResult, TokenProfile, TokenReading, TokenSource, TokenView, with_counter_tokens,
+    with_extended_tokens, with_tokens,
 };
+
+/// Traversal refusal or the visitor's original cause.
+#[derive(Debug)]
+pub enum InspectionError<E, V> {
+    /// An error outside a single readable property.
+    Traversal(E),
+    /// The visitor stopped inspection.
+    Visitor(V),
+}
+
+impl<E, V> From<E> for InspectionError<E, V> {
+    fn from(error: E) -> Self {
+        Self::Traversal(error)
+    }
+}
+
+/// Completion of a property inspection with distinct traversal and visitor errors.
+pub type InspectionResult<E, V> = Result<(), InspectionError<E, V>>;
 
 /// An implicit timestamp input prescribed by the current baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +171,22 @@ pub enum InputError<E, N> {
         /// Precise original lookup outcome.
         resolution: Resolution<()>,
     },
+}
+
+impl<E, N> InputError<E, N> {
+    // Only a local grammar error leaves the containing traversal usable.
+    // Changes of snapshot, foreign inputs and owner refusals are terminal.
+    pub(crate) fn is_local_syntax(&self) -> bool {
+        matches!(
+            self,
+            Self::Child(ChildError::Text { .. })
+                | Self::Missing { .. }
+                | Self::Unexpected { .. }
+                | Self::Duplicate { .. }
+                | Self::Order { .. }
+                | Self::ReferencedData { .. }
+        )
+    }
 }
 
 /// XML-owned canonicalization and reference replay, using the actual source view.

@@ -53,6 +53,7 @@ const REV: RevocationData<'static> = RevocationData {
     issued: at(30),
     fresh_before: Some(at(80)),
     status: Revocation::Clear,
+    reasons: Reasons::ALL,
     crypto: &[],
     delegated: None,
 };
@@ -69,15 +70,18 @@ const CANDIDATE: Candidate<'static> = Candidate {
     members: &[MEMBER],
 };
 const CANDIDATES: &[Candidate<'static>] = &[CANDIDATE];
+const EVIDENCE: PathEvidence<'static> = PathEvidence {
+    revoked_ca_at: None,
+    revocations: &[REV],
+    retry: RetryCause::Other,
+};
 const INITIAL_SIGNATURE: Signature<'static> = Signature {
     value: VALUE,
     validity: VALID,
     candidates: CANDIDATES,
     model: ValidityModel::Shell,
-    revoked_ca_at: None,
-    revocations: &[REV],
+    current: &[Some(EVIDENCE)],
     affected_crypto: &[],
-    retry: RetryCause::Other,
 };
 const REQUIREMENTS: Requirements<'static> = Requirements {
     crypto: ETSI_TS_119_312_V2_1_1,
@@ -86,6 +90,11 @@ const REQUIREMENTS: Requirements<'static> = Requirements {
 };
 const CURRENT_PATH: Path<'static> = Path {
     chain: crate::validation::Chain::Valid,
+    expiry_evidence: crate::pki::status::ExpiryEvidence::CaAssuranceAtSigning,
+    signer_revocation: Status::NotRevoked {
+        basis: 0,
+        later: None,
+    },
     anchor: Anchor {
         current: Recognition::Recognized,
         over_interval: Recognition::Recognized,
@@ -103,11 +112,6 @@ fn facts() -> Facts<'static> {
         signer: Some(Signer {
             not_before: VALID.not_before,
             not_after: VALID.not_after,
-            expiry_evidence: crate::pki::status::ExpiryEvidence::CaAssuranceAtSigning,
-            revocation: Status::NotRevoked {
-                basis: 0,
-                later: None,
-            },
         }),
         references: &[Reference::Intact],
         value: Value::Verified,
@@ -430,11 +434,170 @@ const TIMESTAMP: Timestamp<'static> = Timestamp {
     not_before: None,
     imprint: Hash::Sha256,
     current: Decision::Passed,
+    current_path: None,
     past: None,
     acceptance: &[],
     covered: &[],
     required: false,
 };
+
+#[test]
+fn current_evidence_follows_original_path_even_when_history_is_sparse() {
+    // The failed first path has a different CA cutoff. Neither it nor a
+    // missing history slot can be substituted for the second path.
+    let paths = [
+        Path {
+            signer_revocation: Status::Unknown { basis: 0 },
+            ..CURRENT_PATH
+        },
+        Path {
+            signer_revocation: Status::NotFresh { basis: 1 },
+            ..CURRENT_PATH
+        },
+    ];
+    let mut current = facts();
+    current.paths = &paths;
+    let history = [
+        Some(PathEvidence {
+            revoked_ca_at: Some(at(29)),
+            ..EVIDENCE
+        }),
+        Some(PathEvidence {
+            revoked_ca_at: Some(at(30)),
+            retry: RetryCause::Freshness {
+                record: &REV,
+                retry_at: None,
+            },
+            ..EVIDENCE
+        }),
+    ];
+    let mut input = inputs(&current);
+    input.signature.current = &history;
+    let report = run(&input, &REQUIREMENTS);
+    assert_eq!(report.current.path, Some(1));
+    assert_eq!(report.current.sub, Some(SubIndication::TryLater));
+    assert_eq!(report.decision, Decision::Passed);
+    let incomplete = [history[0], None];
+    input.signature.current = &incomplete;
+    assert_eq!(
+        run(&input, &REQUIREMENTS).decision,
+        Decision::Finding(SubIndication::TryLater)
+    );
+    input.signature.current = &history;
+    let mut standalone = PastInputs {
+        object_count: 7,
+        proofs: HISTORICAL,
+        now: CURRENT,
+        current: Decision::Finding(SubIndication::RevokedCaNoPoe),
+        current_path: Some(1),
+        signature: input.signature,
+    };
+    let work = memory(1 << 20, 1_000_000);
+    let evaluate = |input: &PastInputs<'_>| {
+        validate_past_signature(input, &REQUIREMENTS, &work)
+            .unwrap()
+            .decision
+    };
+    assert_eq!(evaluate(&standalone), Decision::Passed);
+    standalone.current_path = Some(0);
+    assert_eq!(evaluate(&standalone), standalone.current);
+    standalone.current_path = None;
+    assert_eq!(evaluate(&standalone), standalone.current);
+    standalone.current_path = Some(1);
+    standalone.signature.current = &incomplete;
+    assert_eq!(evaluate(&standalone), standalone.current);
+}
+
+#[test]
+fn delegated_issuer_uses_only_proofs_available_at_its_timestamp() {
+    // A newer accepted timestamp supplies the independent issuer proof.
+    // Its upper limit must also admit the exact revocation object.
+    let issuer = [Member {
+        object: DIGEST,
+        crypto: &[],
+        revocations: RevocationCheck::Waived,
+    }];
+    let chain = [Candidate {
+        members: &issuer,
+        ..CANDIDATE
+    }];
+    let records = [RevocationData {
+        delegated: Some(Delegated {
+            candidates: &chain,
+            model: ValidityModel::Shell,
+        }),
+        ..REV
+    }];
+    let members = [Member {
+        revocations: RevocationCheck::Required(&records),
+        ..MEMBER
+    }];
+    let candidates = [Candidate {
+        members: &members,
+        ..CANDIDATE
+    }];
+    let signature = Signature {
+        candidates: &candidates,
+        ..INITIAL_SIGNATURE
+    };
+    let tokens = [
+        Timestamp {
+            covered: &[Covered::Direct(DIGEST), Covered::Direct(OLD_TOKEN)],
+            ..TIMESTAMP
+        },
+        Timestamp {
+            object: OLD_TOKEN,
+            generated: at(25),
+            current: Decision::Finding(SubIndication::OutOfBoundsNoPoe),
+            current_path: Some(0),
+            past: Some(signature),
+            ..TIMESTAMP
+        },
+    ];
+    let current = facts();
+    let mut input = inputs(&current);
+    input.timestamps = &tokens;
+    let report = run(&input, &REQUIREMENTS);
+    assert_eq!(report.timestamps()[1].decision, Decision::Passed);
+    let rejected = [
+        Timestamp {
+            current: Decision::Finding(SubIndication::HashFailure),
+            ..tokens[0]
+        },
+        tokens[1],
+    ];
+    input.timestamps = &rejected;
+    let report = run(&input, &REQUIREMENTS);
+    assert!(matches!(
+        report.timestamps()[1].past.unwrap().certificate,
+        Some(PastCertificate::Finding {
+            missing_proof: Some(DIGEST),
+            ..
+        })
+    ));
+    let proofs = [Proof {
+        object: DIGEST,
+        at: at(40),
+    }];
+    let standalone = PastCertificateInputs {
+        object_count: 7,
+        proofs: &proofs,
+        now: CURRENT,
+        candidates: &chain,
+        model: ValidityModel::Shell,
+    };
+    assert_eq!(
+        validate_past_certificate(&standalone, &REQUIREMENTS, &memory(1 << 20, 1_000_000)).unwrap(),
+        PastCertificate::Passed {
+            path: 0,
+            horizon: Horizon::Through(at(50))
+        }
+    );
+    assert!(matches!(
+        validate_past_certificate(&standalone, &REQUIREMENTS, &memory(1 << 20, 0)),
+        Err(Error::Resource(MemoryError::WorkExceeded))
+    ));
+}
 
 #[test]
 fn newer_valid_token_protects_the_older_token_before_its_hash_sunset() {
@@ -647,12 +810,107 @@ fn past_result(signature: Signature<'_>, sub: SubIndication, proofs: &[Proof]) -
             proofs,
             now: CURRENT,
             current: Decision::Finding(sub),
+            current_path: Some(0),
             signature,
         },
         &REQUIREMENTS,
         &memory(1 << 20, 1_000_000),
     )
     .unwrap()
+}
+
+#[test]
+fn delegated_base_and_delta_have_independent_limits() {
+    // Both proofs exist. The primary issuer's first candidate is too
+    // early for the delta, while the complete list has a different issuer.
+    let signer = |object| Member {
+        object,
+        crypto: &[],
+        revocations: RevocationCheck::Waived,
+    };
+    let primary_members = [signer(ISSUER)];
+    let base_members = [signer(NEW_TOKEN)];
+    let early = Candidate {
+        anchor_sunset: Some(at(30)),
+        members: &primary_members,
+        ..CANDIDATE
+    };
+    let primary = [
+        early,
+        Candidate {
+            anchor_sunset: None,
+            ..early
+        },
+    ];
+    let mut proofs = HISTORICAL.to_vec();
+    proofs.extend([
+        Proof {
+            object: NEW_TOKEN,
+            at: at(20),
+        },
+        Proof {
+            object: OLD_TOKEN,
+            at: at(28),
+        },
+    ]);
+    for (cutoff, valid) in [(at(28), false), (at(29), true)] {
+        let base = [Candidate {
+            anchor_sunset: Some(cutoff),
+            members: &base_members,
+            ..CANDIDATE
+        }];
+        let records = [RevocationData {
+            delegated: Some(Delegated {
+                candidates: &primary,
+                model: ValidityModel::Shell,
+            }),
+            base: Some(BaseCrl {
+                object: OLD_TOKEN,
+                issuer: NEW_TOKEN,
+                issuer_validity: VALID,
+                crypto: &[],
+                delegated: Some(Delegated {
+                    candidates: &base,
+                    model: ValidityModel::Shell,
+                }),
+            }),
+            ..REV
+        }];
+        let members = [Member {
+            revocations: RevocationCheck::Required(&records),
+            ..MEMBER
+        }];
+        let candidates = [Candidate {
+            members: &members,
+            ..CANDIDATE
+        }];
+        let input = PastCertificateInputs {
+            object_count: 7,
+            proofs: &proofs,
+            now: CURRENT,
+            candidates: &candidates,
+            model: ValidityModel::Shell,
+        };
+        let result =
+            validate_past_certificate(&input, &REQUIREMENTS, &memory(1 << 20, 1_000_000)).unwrap();
+        if valid {
+            assert_eq!(
+                result,
+                PastCertificate::Passed {
+                    path: 0,
+                    horizon: Horizon::Before(cutoff)
+                }
+            );
+        } else {
+            assert!(matches!(
+                result,
+                PastCertificate::Finding {
+                    missing_proof: Some(OLD_TOKEN),
+                    ..
+                }
+            ));
+        }
+    }
 }
 
 #[test]
@@ -731,8 +989,11 @@ fn authority_compromise_limits_historical_chain_model() {
         let signature = Signature {
             model: ValidityModel::Chain,
             candidates: &candidates,
-            revocations: &revocations,
-            revoked_ca_at: Some(at(31)),
+            current: &[Some(PathEvidence {
+                revocations: &revocations,
+                revoked_ca_at: Some(at(31)),
+                ..EVIDENCE
+            })],
             ..INITIAL_SIGNATURE
         };
         let report = past_result(signature, sub, HISTORICAL);
@@ -914,7 +1175,7 @@ fn latest_eligible_clear_revocation_sets_the_crypto_horizon() {
 fn issuer_proof_comes_from_the_selected_historical_target_record() {
     let current = facts();
     let mut input = inputs(&current);
-    input.signature.revocations = &[];
+    input.signature.current = &[];
     let report = run(&input, &REQUIREMENTS);
     assert_eq!(report.past.unwrap().revocation_poe, Some(true));
     assert_eq!(report.decision, Decision::Passed);
@@ -1049,10 +1310,13 @@ fn algorithm_and_freshness_recovery_use_their_own_proof_rules() {
     };
     let signature = Signature {
         affected_crypto: &affected,
-        retry: RetryCause::Freshness {
-            record: &record,
-            retry_at: None,
-        },
+        current: &[Some(PathEvidence {
+            retry: RetryCause::Freshness {
+                record: &record,
+                retry_at: None,
+            },
+            ..EVIDENCE
+        })],
         ..INITIAL_SIGNATURE
     };
     let proofs = [
@@ -1099,10 +1363,13 @@ fn delta_freshness_recovery_retains_its_independent_proof_rule() {
         ..REV
     };
     let signature = Signature {
-        retry: RetryCause::Freshness {
-            record: &record,
-            retry_at: None,
-        },
+        current: &[Some(PathEvidence {
+            retry: RetryCause::Freshness {
+                record: &record,
+                retry_at: None,
+            },
+            ..EVIDENCE
+        })],
         ..INITIAL_SIGNATURE
     };
     let mut proofs = HISTORICAL.to_vec();
@@ -1166,7 +1433,10 @@ fn newer_clear_status_supersedes_hold_but_not_permanent_revocation() {
             }];
             let signature = Signature {
                 candidates: &candidates,
-                revocations: &revocations,
+                current: &[Some(PathEvidence {
+                    revocations: &revocations,
+                    ..EVIDENCE
+                })],
                 ..INITIAL_SIGNATURE
             };
             let proofs = [
@@ -1219,7 +1489,10 @@ fn past_signature_only_recovers_the_cited_current_findings() {
 #[test]
 fn ca_revocation_requires_a_separate_proof_of_target_revocation_data() {
     let signature = Signature {
-        revoked_ca_at: Some(at(30)),
+        current: &[Some(PathEvidence {
+            revoked_ca_at: Some(at(30)),
+            ..EVIDENCE
+        })],
         ..INITIAL_SIGNATURE
     };
     let sub = SubIndication::RevokedCaNoPoe;
@@ -1228,7 +1501,10 @@ fn ca_revocation_requires_a_separate_proof_of_target_revocation_data() {
         Decision::Passed
     );
     let earlier = Signature {
-        revoked_ca_at: Some(at(29)),
+        current: &[Some(PathEvidence {
+            revoked_ca_at: Some(at(29)),
+            ..EVIDENCE
+        })],
         ..signature
     };
     assert_eq!(
@@ -1245,10 +1521,13 @@ fn stale_status_is_rechecked_at_proven_signing_time_with_strict_freshness() {
         ..REV
     };
     let signature = Signature {
-        retry: RetryCause::Freshness {
-            record: &record,
-            retry_at: Some(at(80)),
-        },
+        current: &[Some(PathEvidence {
+            retry: RetryCause::Freshness {
+                record: &record,
+                retry_at: Some(at(80)),
+            },
+            ..EVIDENCE
+        })],
         ..INITIAL_SIGNATURE
     };
     let report = past_result(signature, sub, HISTORICAL);
@@ -1256,17 +1535,23 @@ fn stale_status_is_rechecked_at_proven_signing_time_with_strict_freshness() {
     assert_eq!(report.retry_at, Some(at(80)));
     record.fresh_before = Some(at(26));
     let signature = Signature {
-        retry: RetryCause::Freshness {
-            record: &record,
-            retry_at: Some(at(80)),
-        },
+        current: &[Some(PathEvidence {
+            retry: RetryCause::Freshness {
+                record: &record,
+                retry_at: Some(at(80)),
+            },
+            ..EVIDENCE
+        })],
         ..INITIAL_SIGNATURE
     };
     let report = past_result(signature, sub, HISTORICAL);
     assert_eq!(report.decision, Decision::Passed);
     assert_eq!(report.retry_at, None);
     let signature = Signature {
-        retry: RetryCause::Suspension { retry_at: None },
+        current: &[Some(PathEvidence {
+            retry: RetryCause::Suspension { retry_at: None },
+            ..EVIDENCE
+        })],
         ..INITIAL_SIGNATURE
     };
     assert_eq!(
@@ -1294,7 +1579,10 @@ fn shell_slides_on_non_compromise_revocation_and_chain_does_not() {
     }];
     let signature = Signature {
         candidates: &paths,
-        revocations: &revocations,
+        current: &[Some(PathEvidence {
+            revocations: &revocations,
+            ..EVIDENCE
+        })],
         ..INITIAL_SIGNATURE
     };
     let sub = SubIndication::RevokedNoPoe;
@@ -1364,6 +1652,7 @@ fn every_affected_crypto_object_needs_its_own_proof_before_sunset() {
                 proofs: &proofs,
                 now: CURRENT,
                 current,
+                current_path: Some(0),
                 signature,
             },
             &requirements,

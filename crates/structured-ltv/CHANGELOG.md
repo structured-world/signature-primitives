@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.2](https://github.com/structured-world/signature-primitives/compare/structured-ltv-v0.36.1...structured-ltv-v0.36.2) - 2027-01-01
+
+### Added
+
+- *(xades)* inspect timestamp properties and tokens ([#492](https://github.com/structured-world/signature-primitives/pull/492))
+
+## [0.36.1](https://github.com/structured-world/signature-primitives/compare/structured-ltv-v0.36.0...structured-ltv-v0.36.1) - 2027-01-01
+
+### Added
+
+- *(xades)* inspect carried revocation choices ([#487](https://github.com/structured-world/signature-primitives/pull/487))
+
+### Other
+
+- *(ltv)* isolate exact report work from probes ([#490](https://github.com/structured-world/signature-primitives/pull/490))
+
+## [0.36.0](https://github.com/structured-world/signature-primitives/compare/structured-ltv-v0.35.9...structured-ltv-v0.36.0) - 2027-01-01
+
+### Added
+
+- *(ltv)* [**breaking**] identify modern signature variants ([#484](https://github.com/structured-world/signature-primitives/pull/484))
+- *(ltv)* [**breaking**] bind revocation evidence to paths ([#483](https://github.com/structured-world/signature-primitives/pull/483))
+
+## [0.35.9](https://github.com/structured-world/signature-primitives/compare/structured-ltv-v0.35.8...structured-ltv-v0.35.9) - 2027-01-01
+
+### Fixed
+
+- *(ltv)* retry paths with unresolved status ([#479](https://github.com/structured-world/signature-primitives/pull/479))
+
 ## [0.35.8](https://github.com/structured-world/signature-primitives/compare/structured-ltv-v0.35.7...structured-ltv-v0.35.8) - 2027-01-01
 
 ### Added

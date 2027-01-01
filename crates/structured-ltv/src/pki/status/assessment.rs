@@ -310,6 +310,33 @@ impl<'p, 'a> Assessment<'p, 'a> {
         &self.statements
     }
 
+    /// Distinct deciding indices into [`Self::statements`], in reason order
+    /// for a clear or partially covered result. A delta's complete list is
+    /// identified by its `sources.base`, not a second deciding statement.
+    /// A conflict names both statements. No evidence or unplaced time has
+    /// no indexed basis. This walks at most eight reason slots.
+    pub fn deciding(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut selected = [None; 8];
+        match self.status {
+            Status::NotRevoked { .. } | Status::PartialReasons { .. } => {
+                for (position, &index) in self.deciders.iter().enumerate() {
+                    if let Some(index) = index
+                        && !matches!(self.statements[index].finding, Finding::Unknown)
+                        && !selected[..position].contains(&Some(index))
+                    {
+                        selected[position] = Some(index);
+                    }
+                }
+            }
+            Status::Conflict { first, second } => {
+                selected[0] = Some(first);
+                selected[1] = Some(second);
+            }
+            status => selected[0] = status.basis(),
+        }
+        selected.into_iter().flatten()
+    }
+
     /// Indices of the statements that contradict the basis of the status or,
     /// where they share no revocation reason with it, the statement deciding
     /// their own reasons. Contradictions stay listed when a revocation decides

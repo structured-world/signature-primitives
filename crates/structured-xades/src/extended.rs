@@ -227,6 +227,103 @@ pub fn prepare<X: Xml, W: Work>(
     syntax: ReferenceSyntax,
 ) -> ResultFor<Properties<X>, X> {
     let layout = bound.containers();
+    let work = access.execution();
+    let mut references = work.vector();
+    let mut values = work.vector();
+    let mut timestamps = work.vector();
+    let mut seen = [false; 8];
+    let parent = walk(access, bound, syntax, |node, item| {
+        let resource = |cause| Error::Property(properties::Error::Resource { node, cause });
+        match item {
+            Item::References(slot, role) => {
+                admit(&mut seen, slot, node).map_err(Error::Property)?;
+                references
+                    .try_push(
+                        validation::read_references_in(
+                            access,
+                            layout.signature(),
+                            node,
+                            role,
+                            syntax,
+                        )
+                        .map_err(Error::Property)?,
+                    )
+                    .map_err(resource)
+            }
+            Item::Material(slot) => {
+                admit(&mut seen, slot, node).map_err(Error::Property)?;
+                values
+                    .try_push(material::read(access, node).map_err(Error::Property)?)
+                    .map_err(resource)
+            }
+            Item::Timestamp(_, reading) => timestamps
+                .try_push(reading.map_err(Error::Timestamp)?)
+                .map_err(resource),
+        }
+    })?;
+    Ok(Properties {
+        snapshot: layout.snapshot(),
+        signature: layout.signature(),
+        parent,
+        references: references.into_owned(),
+        values: values.into_owned(),
+        timestamps: timestamps.into_owned(),
+    })
+}
+
+enum Item<X: Xml> {
+    References(usize, unsigned::Role),
+    Material(usize),
+    Timestamp(Role, timestamp::InputResult<Timestamp<X>, X>),
+}
+
+/// Inspect each original extended timestamp in the same order as [`prepare`].
+/// Local grammar failures occupy their own ordinal. Unrelated material and
+/// reference properties are not prerequisites for a diagnostic reading.
+///
+/// # Errors
+/// A foreign or changed source, access refusal, resource error or visitor
+/// refusal terminates traversal. Earlier visitor effects are retained.
+pub fn inspect_timestamps<X: Xml, W: Work, V>(
+    access: &Access<'_, X, W>,
+    bound: &Selected<X>,
+    syntax: ReferenceSyntax,
+    mut visit: impl FnMut(
+        timestamp::Property<'_, X::Id, X::Document, X::Generation>,
+        &timestamp::InputResult<Timestamp<X>, X>,
+    ) -> Result<(), V>,
+) -> timestamp::InspectionResult<Error<X::Error, X::Id>, V> {
+    let layout = bound.containers();
+    let mut ordinal = 0;
+    walk(access, bound, syntax, |node, item| {
+        if let Item::Timestamp(role, reading) = item {
+            let property = timestamp::Property {
+                root: Location {
+                    snapshot: layout.snapshot(),
+                    node: layout.signature(),
+                },
+                node,
+                role,
+                ordinal,
+                tokens: reading.as_ref().ok().map(timestamp::Stamp::tokens),
+                namespace: XADES,
+                xml_token: false,
+            };
+            visit(property, &reading).map_err(timestamp::InspectionError::Visitor)?;
+            ordinal += 1;
+        }
+        Ok::<_, timestamp::InspectionError<Error<X::Error, X::Id>, V>>(())
+    })?;
+    Ok(())
+}
+
+fn walk<X: Xml, W: Work, E: From<Error<X::Error, X::Id>>>(
+    access: &Access<'_, X, W>,
+    bound: &Selected<X>,
+    syntax: ReferenceSyntax,
+    mut visit: impl FnMut(X::Id, Item<X>) -> Result<(), E>,
+) -> Result<Option<X::Id>, E> {
+    let layout = bound.containers();
     let signature = layout.signature();
     let permitted = match layout.syntax() {
         Syntax::En319132 => true,
@@ -234,7 +331,7 @@ pub fn prepare<X: Xml, W: Work>(
         Syntax::Ts101903V111 | Syntax::Ts101903V122 => false,
     };
     if layout.snapshot() != access.snapshot() || !permitted {
-        return Err(Error::Timestamp(InputError::Foreign { node: signature }));
+        return Err(Error::Timestamp(InputError::Foreign { node: signature }).into());
     }
     let parent = match layout.unsigned() {
         Some(unsigned) => {
@@ -244,11 +341,7 @@ pub fn prepare<X: Xml, W: Work>(
         None => None,
     };
     let work = access.execution();
-    let mut references = work.vector();
-    let mut values = work.vector();
-    let mut timestamps = work.vector();
     if let Some(parent) = parent {
-        let mut seen = [false; 8];
         for child in access.children(parent) {
             let node = child.map_err(|cause| Error::Property(properties::Error::Child(cause)))?;
             let resource = |cause| Error::Property(properties::Error::Resource { node, cause });
@@ -262,13 +355,7 @@ pub fn prepare<X: Xml, W: Work>(
                 .map_err(|cause| Error::Property(properties::Error::Access(cause)))?;
             match selected {
                 Selection::References(slot, role) => {
-                    admit(&mut seen, slot, node).map_err(Error::Property)?;
-                    references
-                        .try_push(
-                            validation::read_references_in(access, signature, node, role, syntax)
-                                .map_err(Error::Property)?,
-                        )
-                        .map_err(resource)?;
+                    visit(node, Item::References(slot, role))?;
                 }
                 Selection::Timestamp => {
                     let stamp = timestamp::read_fields_in(
@@ -278,42 +365,20 @@ pub fn prepare<X: Xml, W: Work>(
                         node,
                         Role::Signature,
                         syntax == ReferenceSyntax::Original,
-                    )
-                    .map_err(Error::Timestamp)?;
-                    timestamps.try_push(stamp).map_err(resource)?;
+                    );
+                    visit(node, timestamp_item(Role::Signature, stamp)?)?;
                 }
                 Selection::Extended(kind) => {
-                    let stamp = timestamp::read_extended_at(access, signature, parent, node, kind)
-                        .map_err(Error::Timestamp)?;
-                    timestamps.try_push(stamp).map_err(resource)?;
+                    let stamp = timestamp::read_extended_at(access, signature, parent, node, kind);
+                    visit(node, timestamp_item(kind.role(), stamp)?)?;
                 }
                 Selection::Material(slot) => {
-                    admit(&mut seen, slot, node).map_err(Error::Property)?;
-                    values
-                        .try_push(material::read(access, node).map_err(Error::Property)?)
-                        .map_err(resource)?;
+                    visit(node, Item::Material(slot))?;
                 }
                 Selection::Other => {}
             }
         }
     }
-    append_signed_timestamps(access, layout, syntax, &mut timestamps)?;
-    Ok(Properties {
-        snapshot: layout.snapshot(),
-        signature,
-        parent,
-        references: references.into_owned(),
-        values: values.into_owned(),
-        timestamps: timestamps.into_owned(),
-    })
-}
-
-fn append_signed_timestamps<X: Xml, W: Work>(
-    access: &Access<'_, X, W>,
-    layout: &crate::container::Layout<X>,
-    syntax: ReferenceSyntax,
-    timestamps: &mut OwnedVec<Timestamp<X>, W>,
-) -> ResultFor<(), X> {
     let (_, signed_objects) = properties::sections(access, layout).map_err(Error::Property)?;
     if let Some(parent) = signed_objects {
         for child in access.children(parent) {
@@ -346,14 +411,24 @@ fn append_signed_timestamps<X: Xml, W: Work>(
                 node,
                 role,
                 syntax == ReferenceSyntax::Original,
-            )
-            .map_err(Error::Timestamp)?;
-            timestamps
-                .try_push(stamp)
-                .map_err(|cause| Error::Property(properties::Error::Resource { node, cause }))?;
+            );
+            visit(node, timestamp_item(role, stamp)?)?;
         }
     }
-    Ok(())
+    access
+        .inspect(signature, |_| ())
+        .map_err(|cause| Error::Property(properties::Error::Access(cause)))?;
+    Ok(parent)
+}
+
+fn timestamp_item<X: Xml>(
+    role: Role,
+    reading: timestamp::InputResult<Timestamp<X>, X>,
+) -> ResultFor<Item<X>, X> {
+    match reading {
+        Err(cause) if !cause.is_local_syntax() => Err(Error::Timestamp(cause)),
+        reading => Ok(Item::Timestamp(role, reading)),
+    }
 }
 
 fn admit<E, N>(seen: &mut [bool; 8], slot: usize, node: N) -> Result<(), properties::Error<E, N>> {

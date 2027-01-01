@@ -122,10 +122,6 @@ pub struct Signer {
     pub not_before: Instant,
     /// End of validity, inclusive.
     pub not_after: Instant,
-    /// What the revocation evidence says across the interval.
-    pub revocation: Status,
-    /// Separate support for non-revocation once the signer has expired.
-    pub expiry_evidence: ExpiryEvidence,
 }
 
 /// What path validation (RFC 5280 6.1) established about one chain.
@@ -160,6 +156,10 @@ pub struct Path<'a> {
     pub chain: Chain,
     /// The trusted list's answer about its anchor.
     pub anchor: Anchor,
+    /// What the sources authorized by this path say about the signer.
+    pub signer_revocation: Status,
+    /// Separate support for non-revocation once the signer has expired.
+    pub expiry_evidence: ExpiryEvidence,
     /// The revocation status of each authority between the signer and the
     /// anchor.
     pub authorities: &'a [Status],
@@ -475,7 +475,9 @@ pub(super) fn compute(
     let axes = Axes {
         integrity: integrity(facts),
         validity: facts.signer.map(|signer| coverage(facts.time, signer)),
-        revocation: facts.signer.map(|signer| signer.revocation),
+        revocation: facts
+            .signer
+            .and_then(|_| path.map(|index| facts.paths[index].signer_revocation)),
         // The path the outcome names, chosen or the last one tried.
         trust: path
             .and_then(|index| facts.paths.get(index))
@@ -587,7 +589,7 @@ fn decide(
             if facts.paths[index].chain == Chain::DirectTrust {
                 return Ok(());
             }
-            basic_certificate(facts, signer)
+            basic_certificate(facts, signer, &facts.paths[index])
         })
         .and_then(|()| acceptance(facts, facts.now, policy))
         .and_then(|()| elements(facts, policy));
@@ -699,14 +701,14 @@ fn recovered_path(
     let resumed_signer_status = original.sub == SubIndication::TryLater
         && matches!(original.basis, Basis::SignerRevocation | Basis::Path(_));
     if !resumed_signer_status {
-        signer_status_at(signer.revocation, best, facts.content_timestamp)?;
+        signer_status_at(selected.signer_revocation, best, facts.content_timestamp)?;
     }
     if best < signer.not_before || best > signer.not_after {
         return Err(Verdict::on(
             if best < signer.not_before && best < facts.now {
                 SubIndication::NotYetValid
             } else {
-                outside_validity(signer, best)
+                outside_validity(signer, best, selected.expiry_evidence)
             },
             Basis::SignerValidity,
         ));
@@ -774,7 +776,6 @@ fn compare_times(
 ) -> Result<usize, Verdict> {
     use SubIndication as Sub;
     let not_yet = Verdict::on(Sub::NotYetValid, Basis::SignerValidity);
-    let out_of_bounds = Verdict::on(outside_validity(signer, best), Basis::SignerValidity);
     let direct_trust = selected.is_ok_and(|index| facts.paths[index].chain == Chain::DirectTrust);
     match basic {
         Ok(()) => {
@@ -788,7 +789,7 @@ fn compare_times(
                     Basis::Authority { path, index } => {
                         revocation(facts.paths[path].authorities[index])
                     }
-                    _ => revocation(signer.revocation),
+                    _ => revocation(facts.paths[selected?].signer_revocation),
                 };
                 if revoked.is_none_or(|at| at <= best) {
                     return Err(verdict);
@@ -797,7 +798,14 @@ fn compare_times(
                     return Err(not_yet);
                 }
                 if best >= signer.not_after {
-                    return Err(out_of_bounds);
+                    let evidence = match selected {
+                        Ok(index) => facts.paths[index].expiry_evidence,
+                        Err(failure) => facts.paths[failure.path().ok_or(failure)?].expiry_evidence,
+                    };
+                    return Err(Verdict::on(
+                        outside_validity(signer, best, evidence),
+                        Basis::SignerValidity,
+                    ));
                 }
                 if let Basis::Authority { path, .. } | Basis::Path(path) = verdict.basis {
                     return Ok(path);
@@ -1005,23 +1013,25 @@ fn judge(
     // EN 319 102-1 V1.4.1 5.2.6.4 step 4b/c returns this chain for a
     // revoked or held signer, before steps 5-8. Select it for certificate()
     // to report that terminal finding; this does not accept its later limits.
-    if let Some(signer) = signer
-        && (revocation(signer.revocation).is_some_and(|at| at <= now)
+    if signer.is_some()
+        && (revocation(path.signer_revocation).is_some_and(|at| at <= now)
             || matches!(
-                signer.revocation,
+                path.signer_revocation,
                 Status::OnHold { .. } | Status::NotIssued { .. }
             ))
     {
         return Ok(());
     }
-    if let Some(signer) = signer {
-        match signer.revocation {
-            Status::NotFresh { .. } | Status::NoEvidence => {
-                return pending(signer.revocation)
-                    .map_err(|sub| Verdict::on(sub, Basis::Path(index)));
-            }
-            _ => {}
-        }
+    // EN 319 102-1 §5.2.6.4 step 4(e) returns to step 2 before
+    // constraints, validity or revocation issuer checks can mask the cause.
+    // https://www.etsi.org/deliver/etsi_en/319100_319199/31910201/01.04.01_60/en_31910201v010401p.pdf#page=51
+    if signer.is_some()
+        && !matches!(
+            path.signer_revocation,
+            Status::Revoked { .. } | Status::NotRevoked { .. }
+        )
+    {
+        return pending(path.signer_revocation).map_err(|sub| Verdict::on(sub, Basis::Path(index)));
     }
     chain_constraints(index, path)?;
     // 5.2.6.4 step 6 and 5.5.4 step 10, at the current time. Both clauses
@@ -1183,9 +1193,9 @@ fn revocation(status: Status) -> Option<Instant> {
 }
 
 /// Basic X.509 result and content-timestamp upgrades (§5.3.4 step 4).
-fn basic_certificate(facts: &Facts<'_>, signer: Signer) -> Result<(), Verdict> {
+fn basic_certificate(facts: &Facts<'_>, signer: Signer, path: &Path<'_>) -> Result<(), Verdict> {
     let validity = |sub| Verdict::on(sub, Basis::SignerValidity);
-    let status = signer_status_at(signer.revocation, facts.now, facts.content_timestamp);
+    let status = signer_status_at(path.signer_revocation, facts.now, facts.content_timestamp);
     if matches!(
         status,
         Err(Verdict {
@@ -1193,7 +1203,7 @@ fn basic_certificate(facts: &Facts<'_>, signer: Signer) -> Result<(), Verdict> {
             ..
         })
     ) || matches!(
-        signer.revocation,
+        path.signer_revocation,
         Status::NotIssued { .. } | Status::OnHold { .. }
     ) {
         return status;
@@ -1206,7 +1216,7 @@ fn basic_certificate(facts: &Facts<'_>, signer: Signer) -> Result<(), Verdict> {
             {
                 SubIndication::Expired
             } else if status.is_ok() {
-                outside_validity(signer, facts.now)
+                outside_validity(signer, facts.now, path.expiry_evidence)
             } else {
                 SubIndication::OutOfBoundsNoPoe
             },
@@ -1215,11 +1225,11 @@ fn basic_certificate(facts: &Facts<'_>, signer: Signer) -> Result<(), Verdict> {
     status
 }
 
-fn outside_validity(signer: Signer, at: Instant) -> SubIndication {
+fn outside_validity(signer: Signer, at: Instant, expiry_evidence: ExpiryEvidence) -> SubIndication {
     // EN 319 102-1 §5.2.6.4 step 7 and NOTE 8: ordinary positive
     // revocation status does not establish non-revocation after expiry.
     // https://www.etsi.org/deliver/etsi_en/319100_319199/31910201/01.04.01_60/en_31910201v010401p.pdf#page=53
-    if at > signer.not_after && signer.expiry_evidence == ExpiryEvidence::Unestablished {
+    if at > signer.not_after && expiry_evidence == ExpiryEvidence::Unestablished {
         return SubIndication::OutOfBoundsNoPoe;
     }
     SubIndication::OutOfBoundsNotRevoked

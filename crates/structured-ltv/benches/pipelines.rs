@@ -244,6 +244,11 @@ fn validate_paths(memory: &Memory) {
     let ordinary = Path {
         chain: Chain::Valid,
         anchor,
+        signer_revocation: Status::NotRevoked {
+            basis: 0,
+            later: None,
+        },
+        expiry_evidence: ExpiryEvidence::Unestablished,
         authorities: &[],
         materials: &[],
         revocation_issuers: &[],
@@ -265,11 +270,6 @@ fn validate_paths(memory: &Memory) {
             signer: Some(Signer {
                 not_before: Instant::new(500, 0).unwrap(),
                 not_after: Instant::new(2000, 0).unwrap(),
-                revocation: Status::NotRevoked {
-                    basis: 0,
-                    later: None,
-                },
-                expiry_evidence: ExpiryEvidence::Unestablished,
             }),
             references: &[Reference::Intact],
             value: Value::Verified,

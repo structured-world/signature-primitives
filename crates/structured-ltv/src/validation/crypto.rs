@@ -112,8 +112,8 @@ pub struct Bits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Material {
     /// The separately selected hash, if any. Leave this unset for the fixed
-    /// EdDSA, ML-DSA and SLH-DSA variants. Their intrinsic hashes, including
-    /// the prehash fixed by an EdDSA variant, belong to the scheme identity.
+    /// `EdDSA`, ML-DSA and SLH-DSA variants. Their intrinsic hashes, including
+    /// the prehash fixed by an `EdDSA` variant, belong to the scheme identity.
     pub hash: Option<Hash>,
     /// The scheme the signature value was made with.
     pub scheme: Option<Scheme>,

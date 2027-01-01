@@ -41,6 +41,9 @@ under the query that performs it; retained facts are never prepaid work.
   `Requirements` supplies the already selected cryptographic constraints,
   mandatory signature elements and timestamp delay. The named
   `ETSI_TS_119_312_V2_1_1` catalogue is optional data, never an implicit policy.
+  SHA3-224, the contextual and prehashed EdDSA variants, pure ML-DSA and
+  pure SLH-DSA SHA2 parameter sets have distinct identities. These additions
+  require explicit rules. Use `bits: 0` and `hash: None` for the fixed variants.
   Evaluation allocates nothing and admits its bounded traversal through caller
   `Work`. It returns the standard indication, located fact index, unmet
   constraint and independent integrity/time/revocation/trust/change axes.

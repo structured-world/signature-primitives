@@ -4,8 +4,7 @@ use core::borrow::Borrow;
 use core::fmt;
 use core::hash::{BuildHasher, Hash};
 
-use hashbrown::hash_map::RawEntryMut;
-use hashbrown::{DefaultHashBuilder, HashMap, TryReserveError};
+use hashbrown::{DefaultHashBuilder, HashTable, TryReserveError};
 
 use super::allocator::{self, TableAllocator};
 use super::{Memory, MemoryError, Work};
@@ -35,7 +34,7 @@ impl From<RetainError<MemoryError>> for MemoryError {
 /// Implementations must cover all bytes examined by Hash and Eq. This is a
 /// contract for caller-provided code, not a value an untrusted document supplies.
 /// The bound must remain unchanged and successful while a key is stored, just
-/// as Hash and Eq must remain stable. Accounting retains this bound for rehashes.
+/// as Hash and Eq must remain stable: every comparison with that key charges it.
 pub trait HashWork: Hash + Eq {
     /// Work units for one hash/equality traversal, including constant overhead.
     fn hash_work(&self) -> Result<u64, MemoryError>;
@@ -106,14 +105,38 @@ impl HashWork for (crate::Oid<'_>, crate::Oid<'_>) {
 /// control bytes and alignment, not merely the initialized entries. Hashing and
 /// actual collision comparisons are admitted before examining candidate keys.
 ///
+/// Short tag matches and bucket order do not affect lookup charges. Each
+/// lookup admits the complete group with the same full hash, even when the
+/// matching key comes first. Visiting order does depend on the seed, so neither
+/// results nor charges may depend on the order of [`OwnedMap::try_iter`] or
+/// [`OwnedMap::try_retain`].
+///
 /// The table's storage belongs to its account, not to the execution `W`, so
 /// [`OwnedMap::into_owned`] and [`OwnedMap::with_execution`] move a finished
 /// table between executions without copying or rehashing it.
 pub struct OwnedMap<K: HashWork, V, W: Work = Memory> {
-    values: HashMap<K, V, DefaultHashBuilder, TableAllocator>,
+    values: HashTable<Entry<K, V>, TableAllocator>,
+    hasher: DefaultHashBuilder,
     execution: W,
-    key_work: u64,
     maximum_capacity: usize,
+    /// Insertions the table surely accepts before it is rebuilt. A removal
+    /// returns nothing here: whether the engine can reuse that slot depends on
+    /// the seed, and the moment and price of a rebuild must not.
+    vacant: usize,
+}
+
+/// A pair beside its key's full hash. The hash rejects a chance tag match
+/// without reading the key, and growth moves entries without hashing keys.
+struct Entry<K, V> {
+    hash: u64,
+    key: K,
+    value: V,
+}
+
+impl<K, V> Entry<K, V> {
+    fn hash(&self) -> u64 {
+        self.hash
+    }
 }
 
 impl<K: HashWork, V> OwnedMap<K, V> {
@@ -121,7 +144,7 @@ impl<K: HashWork, V> OwnedMap<K, V> {
     ///
     /// The execution must use this table's existing account. On mismatch the
     /// original map is returned unchanged. On success the table, entries,
-    /// capacity, charge and stored key metadata move without copying,
+    /// capacity, charge and stored hashes move without copying,
     /// rehashing, allocation or new work. Previously admitted work is neither
     /// reset nor charged again. Later [`OwnedMap::try_insert`] growth is paid
     /// by `execution`; reads keep using the execution passed to each call.
@@ -149,16 +172,19 @@ impl<K: HashWork, V> OwnedMap<K, V> {
         }
         Ok(OwnedMap {
             values: self.values,
+            hasher: self.hasher,
             execution: execution.clone(),
-            key_work: self.key_work,
             maximum_capacity: self.maximum_capacity,
+            vacant: self.vacant,
         })
     }
 }
 
 impl<K: HashWork + fmt::Debug, V: fmt::Debug, W: Work> fmt::Debug for OwnedMap<K, V, W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.values.fmt(f)
+        f.debug_map()
+            .entries(self.values.iter().map(|entry| (&entry.key, &entry.value)))
+            .finish()
     }
 }
 
@@ -209,9 +235,10 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         MapExecution::Changed {
             map: OwnedMap {
                 values: self.values,
+                hasher: self.hasher,
                 execution,
-                key_work: self.key_work,
                 maximum_capacity: self.maximum_capacity,
+                vacant: self.vacant,
             },
             previous: self.execution,
         }
@@ -219,13 +246,11 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
 
     pub(super) fn new(execution: W) -> Self {
         Self {
-            values: HashMap::with_hasher_in(
-                DefaultHashBuilder::default(),
-                TableAllocator::new(execution.memory().clone()),
-            ),
+            values: HashTable::new_in(TableAllocator::new(execution.memory().clone())),
+            hasher: DefaultHashBuilder::default(),
             execution,
-            key_work: 0,
             maximum_capacity: 0,
+            vacant: 0,
         }
     }
 
@@ -263,9 +288,10 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         let execution = self.values.allocator().memory().clone();
         OwnedMap {
             values: self.values,
+            hasher: self.hasher,
             execution,
-            key_work: self.key_work,
             maximum_capacity: self.maximum_capacity,
+            vacant: self.vacant,
         }
     }
 
@@ -291,6 +317,7 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
     /// the current execution domain, independently of retained storage.
     /// Sparse holes count too. Partial consumption retains the conservative
     /// prepayment; the opaque iterator exposes no cloning/restart operation.
+    /// The order differs between tables with equal entries.
     ///
     /// # Examples
     /// ```
@@ -309,7 +336,7 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         execution: &E,
     ) -> Result<impl Iterator<Item = (&'a K, &'a V)> + 'a + use<'a, K, V, W, E>, MemoryError> {
         execution.charge_work(self.buckets()?)?;
-        Ok(self.values.iter())
+        Ok(self.values.iter().map(|entry| (&entry.key, &entry.value)))
     }
 
     /// Retains entries selected by a fallible predicate, without allocating.
@@ -321,10 +348,9 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
     /// likewise caller-owned code. No key hashing or equality is performed.
     ///
     /// Entries are visited in unspecified order. On the first refusal no more
-    /// predicates or key-work metadata callbacks run; the engine finishes its
-    /// already admitted scan while retaining all remaining entries. Earlier
-    /// removals and predicate value edits, including an edit made by a failing
-    /// predicate, remain. Refusal never reports a successful partial filter.
+    /// predicates run; the engine finishes its already admitted scan while
+    /// retaining all remaining entries. Earlier removals and predicate value
+    /// edits, including an edit made by a failing predicate, remain. Refusal never reports a successful partial filter.
     ///
     /// The original allocation, capacity charge and storage account remain
     /// unchanged. Future growth still uses the map's original execution.
@@ -356,12 +382,11 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
             .charge_work(buckets)
             .map_err(RetainError::Resource)?;
         let mut failure = None;
-        let key_work = &mut self.key_work;
-        self.values.retain(|key, value| {
+        self.values.retain(|entry| {
             if failure.is_some() {
                 return true;
             }
-            match predicate(key, value) {
+            match predicate(&entry.key, &mut entry.value) {
                 Ok(true) => true,
                 Err(reason) => {
                     failure = Some(RetainError::Predicate(reason));
@@ -375,17 +400,6 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
                         failure = Some(RetainError::Resource(reason));
                         return true;
                     }
-                    let removed = match key.hash_work() {
-                        Ok(work) => work,
-                        Err(reason) => {
-                            failure = Some(RetainError::Resource(reason));
-                            return true;
-                        }
-                    };
-                    // HashWork's stored bound is stable by contract. Update
-                    // before hashbrown erases and invokes a possibly panicking Drop.
-                    debug_assert!(*key_work >= removed);
-                    *key_work -= removed;
                     false
                 }
             }
@@ -414,23 +428,23 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         let buckets = self.buckets()?;
         // The audited engine's narrowest control group is four bytes. Wider
         // scalar/SIMD groups perform the same fixed group operations. One unit
-        // admits one group visit; triangular probing visits each group once.
+        // admits one group visit, including its fixed number of stored-hash
+        // comparisons; triangular probing visits each group once.
         Ok(buckets / 4)
     }
 
     fn rehash_work(&self) -> Result<u64, MemoryError> {
-        // reserve(1) can double the current buckets or rehash in place. Every
-        // retained key is hashed once; each slot search may visit all groups.
+        // A rebuild doubles the current buckets or rehashes in place. Every
+        // entry brings its stored hash; each slot search may visit all groups.
         // In-place rehash additionally scans every bucket and swaps entries.
         let buckets = self.buckets()?;
         let groups = buckets.checked_mul(2).ok_or(MemoryError::WorkExceeded)? / 4;
-        let moves = (core::mem::size_of::<(K, V)>() as u64)
+        let moves = (core::mem::size_of::<Entry<K, V>>() as u64)
             .checked_mul(2)
             .ok_or(MemoryError::WorkExceeded)?;
         groups
             .checked_add(moves)
             .and_then(|per_entry| per_entry.checked_mul(self.values.len() as u64))
-            .and_then(|work| work.checked_add(self.key_work))
             .and_then(|work| {
                 buckets
                     .checked_mul(2)
@@ -449,7 +463,57 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
             .checked_add(self.control_work()?)
             .ok_or(MemoryError::WorkExceeded)?;
         execution.charge_work(work)?;
-        Ok(self.values.hasher().hash_one(key))
+        Ok(self.hasher.hash_one(key))
+    }
+
+    /// Growth may reorder even keys whose Hash implementations write
+    /// identical bytes. Admit the whole group at once so that even a refused
+    /// lookup leaves the same budget regardless of bucket order.
+    fn matching_bucket<Q: HashWork + ?Sized>(
+        &self,
+        hash: u64,
+        query: &Q,
+        execution: &impl Work,
+    ) -> Result<Option<usize>, MemoryError>
+    where
+        K: Borrow<Q>,
+    {
+        let mut first = None;
+        let mut collision = false;
+        let mut total = 0u64;
+        for index in self.values.iter_hash_buckets(hash) {
+            let candidate = self.values.get_bucket(index).expect("occupied bucket");
+            if candidate.hash != hash {
+                continue;
+            }
+            if first.is_none() {
+                first = Some((index, candidate));
+            } else {
+                collision = true;
+            }
+            let cost = candidate.key.hash_work()?;
+            total = total
+                .checked_add(query.hash_work()?)
+                .and_then(|sum| sum.checked_add(cost))
+                .ok_or(MemoryError::WorkExceeded)?;
+        }
+        let Some((index, candidate)) = first else {
+            return Ok(None);
+        };
+        if !collision {
+            execution.charge_work(total)?;
+            return Ok((query == candidate.key.borrow()).then_some(index));
+        }
+        // Only a full collision needs another probe. Reuse the query hash
+        // and avoid allocating a list of candidate indices.
+        execution.charge_work(
+            total
+                .checked_add(self.control_work()?)
+                .ok_or(MemoryError::WorkExceeded)?,
+        )?;
+        Ok(self.values.find_bucket_index(hash, |entry| {
+            entry.hash == hash && query == entry.key.borrow()
+        }))
     }
 
     /// Looks up a key after admitting its complete possible probe work.
@@ -503,14 +567,13 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key, execution)?;
-        let mut failure = None;
-        let entry = self.values.raw_entry().from_hash(hash, |candidate| {
-            equivalent(execution, key, candidate, &mut failure)
-        });
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
-        Ok(entry)
+        let Some(index) = self.matching_bucket(hash, key, execution)? else {
+            return Ok(None);
+        };
+        let Some(entry) = self.values.get_bucket(index) else {
+            unreachable!("the matching bucket is still occupied");
+        };
+        Ok(Some((&entry.key, &entry.value)))
     }
 
     /// Looks up an entry for mutation without exposing table growth.
@@ -541,7 +604,7 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
     /// Uses the same Hash/Eq/`Borrow` and [`HashWork`] requirements as
     /// [`Self::get_key_value_borrowed`]. Current work admits hashing, probes and
     /// each candidate comparison before exposing a mutable value. Refusal is
-    /// `Err`, never absence or a synthetic match. No owned query, second lookup
+    /// `Err`, never absence or a synthetic match. No owned query, second hash
     /// or table/account rebinding is performed.
     pub fn get_mut_borrowed<Q: HashWork + ?Sized>(
         &mut self,
@@ -552,17 +615,19 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key, execution)?;
-        let mut failure = None;
-        let entry = self.values.raw_entry_mut().from_hash(hash, |candidate| {
-            equivalent(execution, key, candidate, &mut failure)
-        });
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
-        Ok(match entry {
-            RawEntryMut::Occupied(entry) => Some(entry.into_mut()),
-            RawEntryMut::Vacant(_) => None,
-        })
+        let Some(index) = self.matching_bucket(hash, key, execution)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.matched_value_mut(index)))
+    }
+
+    /// The caller obtained this index from `matching_bucket` and has not
+    /// modified the table since that lookup.
+    fn matched_value_mut(&mut self, index: usize) -> &mut V {
+        let Some(entry) = self.values.get_bucket_mut(index) else {
+            unreachable!("the matching bucket is still occupied");
+        };
+        &mut entry.value
     }
 
     /// Inserts a value fallibly, or replaces the value for an existing key.
@@ -573,57 +638,66 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
     /// attach it with [`OwnedMap::with_execution`].
     pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, MemoryError> {
         let hash = self.hash_key(&key, &self.execution)?;
-        let mut failure = None;
-        let entry = self.values.raw_entry_mut().from_hash(hash, |candidate| {
-            equivalent(&self.execution, &key, candidate, &mut failure)
-        });
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
-        if let RawEntryMut::Occupied(entry) = entry {
+        if let Some(index) = self.matching_bucket(hash, &key, &self.execution)? {
             let moves = (core::mem::size_of::<V>() as u64)
                 .checked_mul(2)
                 .ok_or(MemoryError::WorkExceeded)?;
             self.execution.charge_work(moves)?;
-            return Ok(Some(core::mem::replace(entry.into_mut(), value)));
+            return Ok(Some(core::mem::replace(
+                self.matched_value_mut(index),
+                value,
+            )));
         }
-        let key_work = self
-            .key_work
-            .checked_add(key.hash_work()?)
-            .ok_or(MemoryError::WorkExceeded)?;
-        if self.values.len() == self.values.capacity() {
-            // Include collision-dependent slot searches, not just key hashes.
-            self.execution.charge_work(self.rehash_work()?)?;
-            self.values.allocator().clear_failure();
-            allocator::scoped(
-                &mut self.values,
-                HashMap::allocator,
-                &self.execution,
-                |values| values.try_reserve(1),
-            )
-            .map_err(|error| match error {
-                TryReserveError::CapacityOverflow => MemoryError::CapacityOverflow,
-                TryReserveError::AllocError { .. } => self.values.allocator().failure(),
-            })?;
-            self.maximum_capacity = self.maximum_capacity.max(self.values.capacity());
+        if self.vacant == 0 {
+            self.rebuild()?;
         }
-        // Reuse the already computed hash after reserve. No key equality is
-        // needed: the first lookup established absence and resize preserves keys.
-        // raw_entry searches for a match; insert_hashed_nocheck subsequently
-        // searches for an insertion slot. Admit both control traversals.
+        // No key equality is needed: the first lookup established absence and
+        // resize preserves keys. Admit the one search for an insertion slot; it
+        // cannot grow the table, which surely has a vacant slot by now.
         self.execution.charge_work(
             self.control_work()?
-                .checked_mul(2)
-                .and_then(|work| work.checked_add(core::mem::size_of::<(K, V)>() as u64))
+                .checked_add(core::mem::size_of::<Entry<K, V>>() as u64)
                 .ok_or(MemoryError::WorkExceeded)?,
         )?;
-        let RawEntryMut::Vacant(entry) = self.values.raw_entry_mut().from_hash(hash, |_| false)
-        else {
-            unreachable!("a predicate that always refuses cannot find an entry");
-        };
-        entry.insert_hashed_nocheck(hash, key, value);
-        self.key_work = key_work;
+        debug_assert!(self.values.capacity() - self.values.len() >= self.vacant);
+        self.values
+            .insert_unique(hash, Entry { hash, key, value }, Entry::hash);
+        self.vacant -= 1;
         Ok(None)
+    }
+
+    /// Makes room for at least one insertion, at a moment and a price that
+    /// depend only on the operations so far.
+    fn rebuild(&mut self) -> Result<(), MemoryError> {
+        self.execution.charge_work(self.rehash_work()?)?;
+        // Audited hashbrown 0.17.1 RawTableInner::reserve_rehash_inner: a
+        // reserve to at most half the capacity rehashes in place, or does
+        // nothing if the slots are already free; a larger one reallocates.
+        // Staying in place must free a quarter of the slots to amortize.
+        let (capacity, len) = (self.maximum_capacity, self.values.len());
+        let additional = if len <= capacity / 4 {
+            (capacity / 2 - len).max(1)
+        } else {
+            capacity + 1 - len
+        };
+        self.values.allocator().clear_failure();
+        allocator::scoped(
+            &mut self.values,
+            HashTable::allocator,
+            &self.execution,
+            |values| values.try_reserve(additional, Entry::hash),
+        )
+        .map_err(|error| match error {
+            TryReserveError::CapacityOverflow => MemoryError::CapacityOverflow,
+            TryReserveError::AllocError { .. } => self.values.allocator().failure(),
+        })?;
+        self.maximum_capacity = capacity.max(self.values.capacity());
+        self.vacant = if self.maximum_capacity > capacity {
+            self.maximum_capacity - len
+        } else {
+            additional
+        };
+        Ok(())
     }
 
     /// Removes an entry, retaining table capacity and its storage charge.
@@ -663,55 +737,20 @@ impl<K: HashWork, V, W: Work> OwnedMap<K, V, W> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key, execution)?;
-        let mut failure = None;
-        let entry = self.values.raw_entry_mut().from_hash(hash, |candidate| {
-            equivalent(execution, key, candidate, &mut failure)
-        });
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
-        let entry = match entry {
-            RawEntryMut::Occupied(entry) => {
-                // Erase examines the adjacent control groups; returning the
-                // pair moves its storage. Admit both before changing the table.
-                let work = (core::mem::size_of::<(K, V)>() as u64)
-                    .checked_mul(2)
-                    .and_then(|work| work.checked_add(2))
-                    .ok_or(MemoryError::WorkExceeded)?;
-                let removed_work = entry.key().hash_work()?;
-                execution.charge_work(work)?;
-                let (removed_key, value) = entry.remove_entry();
-                self.key_work -= removed_work;
-                // Settle metadata before caller-owned Drop can unwind.
-                drop(removed_key);
-                Some(value)
-            }
-            RawEntryMut::Vacant(_) => None,
+        let Some(index) = self.matching_bucket(hash, key, execution)? else {
+            return Ok(None);
         };
-        Ok(entry)
+        // Erase examines the adjacent control groups; returning the entry
+        // moves its storage. Admit both before changing the table.
+        let work = (core::mem::size_of::<Entry<K, V>>() as u64)
+            .checked_mul(2)
+            .and_then(|work| work.checked_add(2))
+            .ok_or(MemoryError::WorkExceeded)?;
+        execution.charge_work(work)?;
+        let Ok(entry) = self.values.get_bucket_entry(index) else {
+            unreachable!("the matching bucket is still occupied");
+        };
+        let (removed, _) = entry.remove();
+        Ok(Some(removed.value))
     }
-}
-
-/// A synthetic match stops hashbrown immediately on exhaustion. The caller
-/// checks failure before exposing or mutating the matched entry, so no false
-/// equality escapes and no expensive comparison runs after a refusal.
-fn equivalent<K: HashWork + Borrow<Q>, Q: HashWork + ?Sized, W: Work>(
-    memory: &W,
-    query: &Q,
-    candidate: &K,
-    failure: &mut Option<MemoryError>,
-) -> bool {
-    let cost = query.hash_work().and_then(|query| {
-        candidate.hash_work().and_then(|candidate| {
-            query
-                .checked_add(candidate)
-                .ok_or(MemoryError::WorkExceeded)
-        })
-    });
-    let admitted = cost.and_then(|cost| memory.charge_work(cost));
-    if let Err(reason) = admitted {
-        *failure = Some(reason);
-        return true;
-    }
-    query == candidate.borrow()
 }

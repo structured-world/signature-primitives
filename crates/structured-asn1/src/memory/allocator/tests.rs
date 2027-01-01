@@ -93,6 +93,31 @@ fn table_scope_is_cleared_after_success_and_after_refusal() {
     assert!(!values.allocator().scope_installed());
 }
 
+#[cfg(feature = "std")]
+#[test]
+fn table_scope_is_cleared_on_unwind_and_keeps_charges_consistent() {
+    // A panic inside the scoped call must not leave its frame installed.
+    // Admitted storage and work stay charged, and a later scope works.
+    let memory = memory(64, 1000);
+    let mut values = TableVec::new_in(TableAllocator::new(memory.clone()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scoped(&mut values, table, &memory, |values| {
+            values.try_reserve_exact(8).unwrap();
+            panic!("deliberate panic inside the scope");
+        })
+    }));
+    assert!(result.is_err());
+    assert!(!values.allocator().scope_installed());
+    assert_eq!((memory.used(), memory.work_used()), (8, 8));
+    scoped(&mut values, table, &memory, |values| {
+        values.try_reserve_exact(16)
+    })
+    .unwrap();
+    assert!(!values.allocator().scope_installed());
+    drop(values);
+    assert_eq!(memory.used(), 0);
+}
+
 #[test]
 fn table_grow_admits_new_then_old_and_keeps_refused_work_spent() {
     // Mirrors the published vector allocator: capacity first, then the new

@@ -62,7 +62,8 @@ fn borrowed_mutation_exact_current_local_and_aggregate_boundaries() {
                 .unwrap();
             let mut required = measured.work_used();
             if remove {
-                required += 2 * size_of::<(OwnedText, usize)>() + 2;
+                // The moved entry is the pair beside its stored hash.
+                required += 2 * size_of::<(u64, OwnedText, usize)>() + 2;
             }
             let (local, aggregate, success) = match boundary {
                 0 => (required - 1, 4096, false),

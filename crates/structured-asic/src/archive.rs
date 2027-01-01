@@ -376,6 +376,9 @@ impl<'v, 's, N: Copy, D: Copy + Eq, G: Copy + Eq, S: RangeSource> Graph<'v, 's, 
         }
         execution.charge_work(order.len() as u64).map_err(refusal)?;
         order.reverse();
+        // Obligations in the order they first appear. The set only removes
+        // duplicates: its own order varies by seed and would reorder findings.
+        let mut obligations = execution.vector();
         let mut required = execution.map();
         let mut covered = execution.map();
         for index in &order {
@@ -384,7 +387,7 @@ impl<'v, 's, N: Copy, D: Copy + Eq, G: Copy + Eq, S: RangeSource> Graph<'v, 's, 
             for target in node.objects().iter().flatten() {
                 actual.try_insert(target.ordinal(), ()).map_err(refusal)?;
             }
-            for (ordinal, ()) in required.try_iter(&execution).map_err(refusal)? {
+            for ordinal in &obligations {
                 if actual.get(ordinal, &execution).map_err(refusal)?.is_none() {
                     let related = archive
                         .member(*ordinal, &execution)
@@ -401,14 +404,12 @@ impl<'v, 's, N: Copy, D: Copy + Eq, G: Copy + Eq, S: RangeSource> Graph<'v, 's, 
                         .map_err(refusal)?;
                 }
             }
-            for target in node.objects().iter().flatten() {
-                required.try_insert(target.ordinal(), ()).map_err(refusal)?;
-            }
-            required
-                .try_insert(node.member.ordinal(), ())
-                .map_err(refusal)?;
-            if let Some(token) = node.timestamp {
-                required.try_insert(token.ordinal(), ()).map_err(refusal)?;
+            let own = [Some(node.member), node.timestamp];
+            for target in node.objects().iter().chain(&own).flatten() {
+                let ordinal = target.ordinal();
+                if required.try_insert(ordinal, ()).map_err(refusal)?.is_none() {
+                    obligations.try_push(ordinal).map_err(refusal)?;
+                }
             }
             covered = actual;
         }

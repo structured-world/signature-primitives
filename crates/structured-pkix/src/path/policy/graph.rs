@@ -299,17 +299,8 @@ impl<'a, E: Work> Processing<'a, E> {
         // RFC9618 §5.3(2): every missing expected policy gets one child with
         // all matching parents. Exact matches above consumed their groups.
         if has_any && (self.inhibit_any_policy > 0 || (self_issued && !last)) {
-            let mut missing = self.execution.vector();
-            for (policy, _) in expecting.try_iter(&self.execution).map_err(fail)? {
+            for (policy, parents) in self.unmatched(expecting, meter)? {
                 admit(meter, 1, self.offset)?;
-                missing.try_push(*policy).map_err(fail)?;
-            }
-            for policy in missing {
-                admit(meter, 1, self.offset)?;
-                let parents = expecting
-                    .remove(&policy, &self.execution)
-                    .map_err(fail)?
-                    .expect("a recorded group");
                 let at = self.push(policy, parents, self.execution.vector(), meter)?;
                 next.push(at).map_err(fail)?;
             }
@@ -332,6 +323,36 @@ impl<'a, E: Work> Processing<'a, E> {
             self.clear();
         }
         Ok(())
+    }
+
+    /// The groups no certificate policy matched, in frontier order. The table's
+    /// own order varies by its seed and would reorder the children made of them.
+    fn unmatched(
+        &self,
+        mut expecting: OwnedMap<Oid<'a>, Indices<E>, E>,
+        meter: &mut impl Meter,
+    ) -> Result<OwnedVec<(Oid<'a>, Indices<E>), E>, Overflow> {
+        let fail = |reason| resource(reason, self.offset);
+        let mut unmatched = self.execution.vector();
+        for at in self.frontier.iter() {
+            let node = &self.nodes.as_ref().expect("a live graph")[at];
+            if !node.live {
+                continue;
+            }
+            let inline = [node.policy];
+            let expected = if node.expected.is_empty() {
+                &inline[..]
+            } else {
+                &node.expected
+            };
+            admit(meter, expected.len(), self.offset)?;
+            for policy in expected {
+                if let Some(parents) = expecting.remove(policy, &self.execution).map_err(fail)? {
+                    unmatched.try_push((*policy, parents)).map_err(fail)?;
+                }
+            }
+        }
+        Ok(unmatched)
     }
 
     /// Every dead ancestor enters this intrusive stack once. Shared descendants
@@ -515,6 +536,10 @@ impl<'a, E: Work> Processing<'a, E> {
         let fail = |reason| resource(reason, self.offset);
         let mut output = self.execution.vector();
         if let Some(nodes) = &self.nodes {
+            admit(meter, wanted.len(), self.offset)?;
+            let unrestricted = wanted.is_empty() || wanted.contains(&oid::ANY_POLICY);
+            // Collected in node or caller order: table order varies by its seed,
+            // and the cost of sorting below depends on the order it starts from.
             let mut authority: OwnedMap<Oid<'a>, (), E> = self.execution.map();
             for node in nodes {
                 admit(meter, 1, self.offset)?;
@@ -526,31 +551,23 @@ impl<'a, E: Work> Processing<'a, E> {
                 if (node.policy != oid::ANY_POLICY && nodes[parent].policy == oid::ANY_POLICY)
                     || (node.policy == oid::ANY_POLICY && node.depth == self.depth)
                 {
-                    authority.try_insert(node.policy, ()).map_err(fail)?;
+                    let known = authority.try_insert(node.policy, ()).map_err(fail)?;
+                    if known.is_none() && unrestricted {
+                        output.try_push(node.policy).map_err(fail)?;
+                    }
                 }
             }
-            let mut requested: OwnedMap<Oid<'a>, (), E> = self.execution.map();
-            for policy in wanted {
-                admit(meter, 1, self.offset)?;
-                requested.try_insert(*policy, ()).map_err(fail)?;
-            }
-            let unrestricted = wanted.is_empty()
-                || requested
-                    .get(&oid::ANY_POLICY, &self.execution)
-                    .map_err(fail)?
-                    .is_some();
-            if unrestricted {
-                for (policy, ()) in authority.try_iter(&self.execution).map_err(fail)? {
-                    admit(meter, 1, self.offset)?;
-                    output.try_push(*policy).map_err(fail)?;
-                }
-            } else {
+            if !unrestricted {
                 let any = authority
                     .get(&oid::ANY_POLICY, &self.execution)
                     .map_err(fail)?
                     .is_some();
-                for (policy, ()) in requested.try_iter(&self.execution).map_err(fail)? {
+                let mut requested: OwnedMap<Oid<'a>, (), E> = self.execution.map();
+                for policy in wanted {
                     admit(meter, 1, self.offset)?;
+                    if requested.try_insert(*policy, ()).map_err(fail)?.is_some() {
+                        continue;
+                    }
                     if any
                         || authority
                             .get(policy, &self.execution)
@@ -788,6 +805,56 @@ mod tests {
     }
 
     #[test]
+    fn equal_chains_cost_equal_work_and_build_equal_graphs() {
+        // Every run hashes under its own seeds. Nodes synthesized for a present
+        // anyPolicy and the sorted output must follow the certificates' order.
+        static NAMES: [[u8; 1]; 12] = [
+            [0x31],
+            [0x36],
+            [0x3b],
+            [0x34],
+            [0x39],
+            [0x32],
+            [0x37],
+            [0x3c],
+            [0x35],
+            [0x3a],
+            [0x33],
+            [0x38],
+        ];
+        let named = NAMES
+            .iter()
+            .map(|name| Oid::from_bytes(name))
+            .collect::<Vec<_>>();
+        let steps = [
+            certificate(&named, &[]),
+            certificate(&[oid::ANY_POLICY], &[]),
+            certificate(&[oid::ANY_POLICY], &[]),
+        ];
+        let parser = Parser::der(crate::fixtures::memory());
+        let read = steps
+            .iter()
+            .map(|der| Certificate::read(&parser, der, 0).unwrap())
+            .collect::<Vec<_>>();
+        for wanted in [&[][..], &named] {
+            let run = || {
+                let execution = crate::fixtures::memory();
+                let graph = process(&read, &execution);
+                let order = graph.nodes.as_ref().unwrap().iter();
+                let order = order.map(|node| node.policy).collect::<Vec<_>>();
+                let settled = graph.settle(None, wanted, &mut ()).unwrap();
+                assert_eq!(settled.policies().len(), named.len());
+                assert!(settled.policies().is_sorted_by_key(|oid| oid.as_bytes()));
+                (order, execution.work_used())
+            };
+            let first = run();
+            for _ in 0..16 {
+                assert_eq!(run(), first);
+            }
+        }
+    }
+
+    #[test]
     fn settlement_resource_refusal_keeps_the_processing_location() {
         // Exhaust the same operation domain immediately before settlement.
         // A resource error must retain its location and release all scratch.
@@ -800,8 +867,6 @@ mod tests {
             .iter()
             .map(|der| Certificate::read(&parser, der, 0).unwrap())
             .collect::<Vec<_>>();
-        // Hash tables have independent seeds, so setup work cannot be
-        // calibrated with a different graph's collision comparisons.
         let execution = Memory::new(Arc::new(MemoryAccount::new(1024 * 1024, WORK)));
         let graph = process(&read, &execution);
         execution

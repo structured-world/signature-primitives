@@ -12,6 +12,70 @@ fn memory(storage: usize, work: usize) -> Memory {
 }
 
 #[test]
+fn equal_operations_cost_equal_work_in_every_table() {
+    // Each table has its own random seed. A budget that completed once must
+    // complete again: neither hits, misses, growth, updates nor removals may
+    // charge for keys that merely share a few hash bits under one seed.
+    let run = || {
+        let memory = memory(1 << 20, usize::MAX);
+        let mut map = memory.map();
+        for key in 0..300usize {
+            map.try_insert(key, key).unwrap();
+        }
+        for key in 0..600 {
+            assert_eq!(map.get(&key, &memory).unwrap().is_some(), key < 300);
+        }
+        for key in (0..300).step_by(2) {
+            map.try_insert(key, 0).unwrap();
+            map.remove(&key, &memory).unwrap();
+        }
+        for key in 600..900 {
+            map.try_insert(key, key).unwrap();
+        }
+        map.try_retain(&memory, |key, _| Ok::<_, ()>(*key % 5 == 0))
+            .unwrap();
+        for key in 900..1500 {
+            map.try_insert(key, key).unwrap();
+        }
+        (memory.work_used(), memory.used())
+    };
+    let first = run();
+    for _ in 0..32 {
+        assert_eq!(run(), first);
+    }
+}
+
+#[test]
+fn replacing_keys_forever_keeps_a_bounded_table() {
+    // Removed slots are not counted as vacant, so a small live set rebuilds
+    // its table from time to time. It must do so in place, not by growing.
+    for live in [1, 3, 20, 100usize] {
+        let memory = memory(1 << 20, usize::MAX);
+        let mut map = memory.map();
+        for key in 0..live {
+            map.try_insert(key, key).unwrap();
+        }
+        let mut settled = 0;
+        for key in live..live + 20_000 {
+            assert_eq!(
+                map.remove(&(key - live), &memory).unwrap(),
+                Some(key - live)
+            );
+            map.try_insert(key, key).unwrap();
+            if key == live + 2_000 {
+                settled = memory.used();
+            }
+        }
+        assert_eq!(map.len(), live);
+        assert_eq!(memory.used(), settled);
+        assert!(map.maximum_capacity <= 8 * live.max(3));
+        for key in 20_000..20_000 + live {
+            assert_eq!(map.get(&key, &memory).unwrap(), Some(&key));
+        }
+    }
+}
+
+#[test]
 fn rebind_moves_execution_without_copying_or_account_owner_increment() {
     // Repeated foreign-source census updates must not add an atomic owner
     // increment per artifact. Transfer back preserves the same value address,
@@ -198,8 +262,8 @@ impl HashWork for BorrowedKey<'_> {
 
 #[test]
 fn borrowed_lookup_admits_hash_borrow_and_each_collision_before_side_effects() {
-    // Refusal before hashing or during a collision chain must stop before
-    // Borrow/Eq, never expose the synthetic match or retry the query hash.
+    // Admission covers the entire group and its second probe before the
+    // first Borrow/Eq. The query hash must never be retried.
     let calls = BorrowedCounters::default();
     let storage = memory(4096, 100_000);
     let mut map = storage.map();
@@ -220,11 +284,13 @@ fn borrowed_lookup_admits_hash_borrow_and_each_collision_before_side_effects() {
     let hash_cost = 1 + usize::try_from(map.control_work().unwrap()).unwrap();
     let capacity = storage.used();
     let original_work = storage.work_used();
+    let needed = hash_cost + usize::try_from(map.control_work().unwrap()).unwrap() + 8;
     for (work, comparisons, success) in [
         (0, 0, false),
         (hash_cost, 0, false),
-        (hash_cost + 7, 3, false),
-        (hash_cost + 8, 4, true),
+        (hash_cost + 7, 0, false),
+        (needed - 1, 0, false),
+        (needed, 4, true),
     ] {
         calls.reset();
         let current = memory(0, work);
@@ -304,8 +370,8 @@ fn borrowed_lookup_exact_parser_ceiling_is_not_bypassed_by_current_account() {
 
 #[test]
 fn borrowed_mutation_collision_refusal_stops_before_unpaid_borrow_or_erase() {
-    // A synthetic raw-entry match on refusal must never escape as a mutable
-    // value or erase a colliding key. Reuse the existing paid equality kernel.
+    // Refusing a collision group must not borrow a key, expose a mutable
+    // value or erase a colliding key.
     let calls = BorrowedCounters::default();
     let storage = memory(4096, 100_000);
     let mut map = storage.map();
@@ -326,12 +392,14 @@ fn borrowed_mutation_collision_refusal_stops_before_unpaid_borrow_or_erase() {
     let hash_cost = 1 + usize::try_from(map.control_work().unwrap()).unwrap();
     let capacity = storage.used();
     let producer_work = storage.work_used();
+    let needed = hash_cost + usize::try_from(map.control_work().unwrap()).unwrap() + 8;
     for remove in [false, true] {
         for (work, comparisons, success) in [
             (0, 0, false),
             (hash_cost, 0, false),
-            (hash_cost + 7, 3, false),
-            (hash_cost + 8, 4, true),
+            (hash_cost + 7, 0, false),
+            (needed - 1, 0, false),
+            (needed, 4, true),
         ] {
             calls.reset();
             let current = memory(0, work);
@@ -350,7 +418,6 @@ fn borrowed_mutation_collision_refusal_stops_before_unpaid_borrow_or_erase() {
             assert_eq!(calls.borrows.get(), comparisons);
             assert_eq!(calls.equals.get(), comparisons);
             assert_eq!(map.len(), 4);
-            assert_eq!(map.key_work, 4);
             assert_eq!(storage.used(), capacity);
             assert_eq!(storage.work_used(), producer_work);
             assert_eq!(current.used(), 0);
@@ -360,9 +427,9 @@ fn borrowed_mutation_collision_refusal_stops_before_unpaid_borrow_or_erase() {
 
 #[cfg(feature = "std")]
 #[test]
-fn borrowed_remove_key_drop_panic_keeps_remaining_key_metadata_consistent() {
-    // Erased-key accounting must settle before the removed key's destructor
-    // can unwind. Otherwise future rehashes retain a nonexistent key's work.
+fn borrowed_remove_key_drop_panic_leaves_a_consistent_usable_map() {
+    // The entry must leave the table before the removed key's destructor can
+    // unwind. Otherwise dropping the map would drop the same key again.
     struct PanicKey<'a> {
         value: &'static str,
         panic: &'a Cell<bool>,
@@ -410,7 +477,6 @@ fn borrowed_remove_key_drop_panic_keeps_remaining_key_metadata_consistent() {
     }));
     assert!(result.is_err());
     assert!(map.is_empty());
-    assert_eq!(map.key_work, 0);
     map.try_insert(
         PanicKey {
             value: "other",
@@ -419,7 +485,7 @@ fn borrowed_remove_key_drop_panic_keeps_remaining_key_metadata_consistent() {
         2,
     )
     .unwrap();
-    assert_eq!(map.key_work, 6);
+    assert_eq!(map.get_mut_borrowed("other", &current), Ok(Some(&mut 2)));
     drop(map);
     assert_eq!(storage.used(), 0);
 }
@@ -465,7 +531,6 @@ fn retain_empty_and_sparse_maps_keep_storage_and_charge_current_scan() {
     assert_eq!(current.work_used(), 66);
     assert_eq!(current.used(), 0);
     assert!(map.is_empty());
-    assert_eq!(map.key_work, 0);
     assert_eq!(map.maximum_capacity, maximum);
     assert_eq!(storage.work_used(), old_work);
     assert_eq!(storage.used(), capacity);
@@ -520,7 +585,7 @@ fn retain_local_and_aggregate_refusal_precede_predicate_and_erase() {
 fn retain_first_callback_error_preserves_remaining_entries_and_prior_edits() {
     // Order is intentionally unspecified. Two prior removals and the failing
     // callback's value edit survive; no later callback may run.
-    let storage = memory(4096, 100_000);
+    let storage = memory(8192, 100_000);
     let mut map = storage.map();
     for key in 0..8usize {
         map.try_insert(key, 0usize).unwrap();
@@ -537,7 +602,6 @@ fn retain_first_callback_error_preserves_remaining_entries_and_prior_edits() {
     assert_eq!(result, Err(RetainError::Predicate(&cause)));
     assert_eq!(visits, 3);
     assert_eq!(map.len(), 6);
-    assert_eq!(map.key_work, 6);
     assert_eq!(
         map.try_iter(&current)
             .unwrap()
@@ -550,7 +614,6 @@ fn retain_first_callback_error_preserves_remaining_entries_and_prior_edits() {
         map.try_insert(key, 0).unwrap();
     }
     assert_eq!(map.len(), 62);
-    assert_eq!(map.key_work, 62);
     for key in 8..64usize {
         assert_eq!(map.get(&key, &storage).unwrap(), Some(&0));
     }
@@ -580,6 +643,95 @@ impl HashWork for Collision<'_> {
     fn hash_work(&self) -> Result<u64, MemoryError> {
         self.metadata.set(self.metadata.get() + 1);
         Ok(1)
+    }
+}
+
+#[test]
+fn collision_refusal_leaves_the_same_budget_for_unequal_key_costs() {
+    // Admission must not spend an arbitrary prefix of an unordered group.
+    #[derive(PartialEq, Eq)]
+    struct Key(u64);
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            state.write_u8(0);
+        }
+    }
+    impl HashWork for Key {
+        fn hash_work(&self) -> Result<u64, MemoryError> {
+            Ok(self.0 + 1)
+        }
+    }
+    let mut map = memory(1 << 20, usize::MAX).map();
+    for id in 0..32 {
+        map.try_insert(Key(id), id).unwrap();
+    }
+    let full = memory(0, usize::MAX);
+    assert_eq!(map.get(&Key(3), &full).unwrap(), Some(&3));
+    let short = memory(0, full.work_used() - 1);
+    assert_eq!(map.get(&Key(3), &short), Err(MemoryError::WorkExceeded));
+    assert_eq!(
+        short.work_used(),
+        4 + usize::try_from(map.control_work().unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn collision_hits_cost_the_same_after_growth() {
+    // Resizing can reorder keys with identical full hashes. No position in
+    // that group may require a larger budget than another for equal-cost keys.
+    let hashes = Cell::new(0);
+    let equals = Cell::new(0);
+    let metadata = Cell::new(0);
+    let key = |id| Collision {
+        id,
+        hashes: &hashes,
+        equals: &equals,
+        metadata: &metadata,
+    };
+    let run = || {
+        let storage = memory(1 << 20, usize::MAX);
+        let mut map = storage.map();
+        for id in 0..32 {
+            map.try_insert(key(id), id).unwrap();
+        }
+        let lookup = 1 + 2 * usize::try_from(map.control_work().unwrap()).unwrap() + 2 * map.len();
+        for id in 0..32 {
+            let exact = memory(0, lookup);
+            assert_eq!(map.get(&key(id), &exact).unwrap(), Some(&id));
+            assert_eq!(exact.work_remaining(), 0);
+            let short = memory(0, lookup - 1);
+            assert_eq!(
+                map.get_mut(&key(id), &short),
+                Err(MemoryError::WorkExceeded)
+            );
+        }
+        let replace = lookup + 2 * size_of::<usize>();
+        let parser = Parser::new(
+            Encoding::Der,
+            Limits {
+                max_work: (replace - 1) as u64,
+                ..Limits::default()
+            },
+            storage.clone(),
+        );
+        let reader = parser.read(&[], 0).unwrap();
+        let mut map = map.with_execution(&reader.execution()).unwrap();
+        assert_eq!(map.try_insert(key(0), 42), Err(MemoryError::WorkExceeded));
+        let mut map = map.into_owned();
+        let before = storage.work_used();
+        assert_eq!(map.try_insert(key(0), 42).unwrap(), Some(0));
+        assert_eq!(storage.work_used() - before, replace);
+        let erase = lookup + 2 * size_of::<super::Entry<Collision<'_>, usize>>() + 2;
+        assert_eq!(
+            map.remove(&key(0), &memory(0, erase - 1)),
+            Err(MemoryError::WorkExceeded)
+        );
+        assert_eq!(map.remove(&key(0), &memory(0, erase)).unwrap(), Some(42));
+        storage.work_used()
+    };
+    let expected = run();
+    for _ in 0..32 {
+        assert_eq!(run(), expected);
     }
 }
 
@@ -619,16 +771,14 @@ fn retain_removal_refusal_is_sticky_without_hash_equality_or_extra_storage() {
     );
     assert_eq!(visits, 2);
     assert_eq!(map.len(), 15);
-    assert_eq!(map.key_work, 15);
     assert_eq!(hashes.get(), 0);
     assert_eq!(equals.get(), 0);
-    assert_eq!(metadata.get(), 1);
+    assert_eq!(metadata.get(), 0);
     assert_eq!(storage.used(), before);
     assert_eq!(current.used(), 0);
     let next = memory(0, 1000);
     map.try_retain(&next, |_, ()| Ok::<_, ()>(false)).unwrap();
     assert!(map.is_empty());
-    assert_eq!(map.key_work, 0);
 }
 
 #[test]
@@ -645,7 +795,6 @@ fn retain_predicate_cause_precedes_unneeded_erase_admission() {
     );
     assert_eq!(current.work_used(), 4);
     assert_eq!(map.len(), 1);
-    assert_eq!(map.key_work, 1);
 }
 
 #[test]
@@ -707,14 +856,12 @@ fn retain_zero_sized_pair_drops_once_and_keeps_table_capacity_until_drop() {
     map.try_insert(Key, Value).unwrap();
     let before = storage.used();
     assert!(before > 0);
-    // The audited engine chooses a larger minimum table for tiny/ZST entries
-    // on wide-control-group targets. Fund that actual table, not a four-bucket
-    // assumption appropriate only to the usize-pair fixtures above.
+    // The engine chooses the minimum table from the entry size and the
+    // target's control group. Fund that actual table, not a bucket assumption.
     let scan = usize::try_from(map.buckets().unwrap()).unwrap();
     let current = memory(0, scan + 2);
     map.try_retain(&current, |_, _| Ok::<_, ()>(false)).unwrap();
     assert_eq!(DROPS.load(Ordering::Relaxed), 1);
-    assert_eq!(map.key_work, 0);
     assert_eq!(current.work_used(), scan + 2);
     assert_eq!(storage.used(), before);
     assert_eq!(current.used(), 0);
@@ -770,7 +917,6 @@ fn into_owned_keeps_the_same_table_and_charge_after_its_parser_ends() {
     assert_eq!(*value, 14);
     assert_eq!(core::ptr::from_ref(value), address);
     assert_eq!(owned.len(), 20);
-    assert_eq!(owned.key_work, 20);
     assert_eq!(owned.values.capacity(), capacity);
     assert_eq!(storage.used(), used);
     assert_eq!(query.used(), 0);
@@ -838,47 +984,23 @@ fn local_growth_exhaustion_refuses_in_the_allocator_before_the_backend() {
     panic!("no local ceiling funded the growth");
 }
 
-/// A key whose every instance collides, so paid comparisons do not depend on
-/// the per-map random hasher seed and fresh maps cost the same work.
-#[derive(PartialEq, Eq)]
-struct Colliding(usize);
-impl Hash for Colliding {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u8(0);
-    }
-}
-impl HashWork for Colliding {
-    fn hash_work(&self) -> Result<u64, MemoryError> {
-        Ok(1)
-    }
-}
-
-fn full_colliding_map(storage: &Memory) -> OwnedMap<Colliding, usize> {
-    let mut map = storage.map();
-    for key in 0..3 {
-        map.try_insert(Colliding(key), key).unwrap();
-    }
-    assert_eq!(map.values.capacity(), map.len());
-    map
-}
-
 #[test]
 fn aggregate_growth_exhaustion_refuses_in_the_allocator_before_the_backend() {
     // The same sweep on the aggregate account alone, with a fresh account per
     // ceiling so that only this growth decides the outcome. Each fresh map
-    // must cost exactly the measured base, hence keys independent of the seed.
+    // costs exactly the measured base.
     let base = {
         let storage = memory(1 << 20, usize::MAX);
-        full_colliding_map(&storage);
+        full_map(&storage);
         storage.work_used()
     };
     let mut allocator_refusals = 0;
     for extra in 0..100_000 {
         let storage = memory(1 << 20, base + extra);
-        let mut map = full_colliding_map(&storage);
+        let mut map = full_map(&storage);
         let capacity = storage.used();
         map.values.allocator().clear_failure();
-        let result = map.try_insert(Colliding(99), 99);
+        let result = map.try_insert(99, 99);
         if storage.used() != capacity {
             assert!(allocator_refusals > 0);
             return;
@@ -953,9 +1075,7 @@ impl Hash for Spender<'_> {
         {
             self.refused.set(self.refused.get() + 1);
         }
-        // Every key collides, so paid comparisons do not depend on the
-        // per-map random hasher seed and two runs are directly comparable.
-        state.write_u8(0);
+        state.write_usize(self.id);
     }
 }
 impl PartialEq for Spender<'_> {
@@ -999,13 +1119,13 @@ fn spend(spends: bool, local: u64) -> (usize, usize, usize, usize) {
 }
 
 #[test]
-fn reentrant_hash_spending_the_same_execution_during_rehash_is_never_double_counted() {
-    // Rehash calls caller Hash after the new table was admitted. A Hash that
-    // spends the same execution sees the real remainder: totals add exactly,
-    // and under a tight ceiling the local limit is never exceeded.
+fn growth_keeps_stored_hashes_and_a_spending_hash_is_never_double_counted() {
+    // Each insertion hashes its key once and growth hashes none again. A Hash
+    // that spends the same execution sees the real remainder: totals add
+    // exactly, and under a tight ceiling the local limit is never exceeded.
     let (plain, plain_hashes, _, _) = spend(false, 1_000_000);
     let (spent, hashes, refused, len) = spend(true, 1_000_000);
-    assert_eq!(hashes, plain_hashes);
+    assert_eq!((hashes, plain_hashes), (4, 4));
     assert_eq!((refused, len), (0, 4));
     assert_eq!(spent, plain + 5 * hashes);
     let exact = spend(true, spent as u64);
@@ -1021,77 +1141,9 @@ fn reentrant_hash_spending_the_same_execution_during_rehash_is_never_double_coun
 
 #[cfg(feature = "std")]
 #[test]
-fn hash_panic_during_rehash_clears_the_scope_and_keeps_charges_consistent() {
-    // Hashbrown frees the new table when a rehash Hash unwinds. The scope
-    // must be cleared, the old table and its charge retained, admitted work
-    // kept spent, and later growth must install a fresh scope normally.
-    struct Fragile<'a> {
-        id: usize,
-        panic: &'a Cell<bool>,
-    }
-    impl Hash for Fragile<'_> {
-        fn hash<H: Hasher>(&self, state: &mut H) {
-            assert!(
-                self.id == 99 || !self.panic.get(),
-                "deliberate rehash panic"
-            );
-            state.write_usize(self.id);
-        }
-    }
-    impl PartialEq for Fragile<'_> {
-        fn eq(&self, other: &Self) -> bool {
-            self.id == other.id
-        }
-    }
-    impl Eq for Fragile<'_> {}
-    impl HashWork for Fragile<'_> {
-        fn hash_work(&self) -> Result<u64, MemoryError> {
-            Ok(1)
-        }
-    }
-    let panic = Cell::new(false);
-    let storage = memory(1 << 20, usize::MAX);
-    let mut map = storage.map();
-    for id in 0..3 {
-        map.try_insert(Fragile { id, panic: &panic }, ()).unwrap();
-    }
-    assert_eq!(map.values.capacity(), 3);
-    let (used, work) = (storage.used(), storage.work_used());
-    panic.set(true);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        map.try_insert(
-            Fragile {
-                id: 99,
-                panic: &panic,
-            },
-            (),
-        )
-    }));
-    assert!(result.is_err());
-    assert!(!map.values.allocator().scope_installed());
-    assert_eq!(map.len(), 3);
-    assert_eq!(map.values.capacity(), 3);
-    assert_eq!(storage.used(), used);
-    assert!(storage.work_used() > work);
-    panic.set(false);
-    map.try_insert(
-        Fragile {
-            id: 99,
-            panic: &panic,
-        },
-        (),
-    )
-    .unwrap();
-    assert_eq!(map.len(), 4);
-    drop(map);
-    assert_eq!(storage.used(), 0);
-}
-
-#[cfg(feature = "std")]
-#[test]
-fn retain_drop_panic_keeps_key_metadata_consistent_with_erased_table() {
-    // Hashbrown erases before running Drop. Our remaining-key metadata must
-    // already agree if a caller's destructor unwinds out of the filter.
+fn retain_drop_panic_leaves_a_consistent_usable_map() {
+    // Hashbrown erases before running Drop, so a caller's destructor may
+    // unwind out of the filter without its entry being dropped again.
     struct Value<'a>(&'a Cell<bool>);
     impl Drop for Value<'_> {
         fn drop(&mut self) {
@@ -1108,9 +1160,8 @@ fn retain_drop_panic_keeps_key_metadata_consistent_with_erased_table() {
     }));
     assert!(result.is_err());
     assert!(map.is_empty());
-    assert_eq!(map.key_work, 0);
     map.try_insert(2, Value(&panic)).unwrap();
-    assert_eq!(map.key_work, 1);
+    assert_eq!(map.len(), 1);
     drop(map);
     assert_eq!(storage.used(), 0);
 }

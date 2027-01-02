@@ -15,6 +15,9 @@ use structured_cms::{ContentInfo, SignedData};
 
 const KEY: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 
+#[path = "ranged/passes.rs"]
+mod passes;
+
 fn finish<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let mut context = Context::from_waker(Waker::noop());

@@ -1,7 +1,7 @@
 //! A CMS batch whose input is bound to one original `SignedData` container.
 
 use super::{Batch, CheckError, Checked, Outcome, PassError, digest_error};
-use crate::digest::{DigestMemo, DigestOutput};
+use crate::digest::{DigestMemo, DigestOutput, RangeDigest};
 use crate::prepare::{ResolvedBinding, ResolvedSigner};
 use crate::provider::{SignatureMode, SignatureProvider};
 use crate::signed::{Metadata, ranged};
@@ -9,7 +9,7 @@ use crate::stream::{AsyncSource, Source, StreamError};
 use crate::{Error, ErrorCode, SignedData};
 use structured_asn1::Reader;
 use structured_asn1::memory::{Execution, OwnedVec, Work};
-use structured_asn1::range::RangeSource;
+use structured_asn1::range::{RangeSource, Stamp};
 use structured_pkix::algorithm::digest::{Algorithm, AsnDigest};
 
 pub(super) const CONTENT: &str = "signedData.encapContentInfo";
@@ -189,9 +189,9 @@ impl<'operation, 'a, P: SignatureProvider<'a>> DocumentBatch<'operation, 'a, P> 
         for request in requests {
             execution.charge_work(1).map_err(refusal)?;
             let parts = request.into_parts();
-            let payload = memo
-                .find(&parts.digest, &execution)
-                .map_err(|error| ReuseError::Check(digest_error(error)))?
+            let payload = digests
+                .lookup(&parts.digest, &execution)
+                .map_err(ReuseError::Check)?
                 .ok_or(ReuseError::MissingDigest {
                     signer: parts.signer.span().start,
                 })?;
@@ -339,6 +339,7 @@ pub struct ContentDigests<'a, P: SignatureProvider<'a>> {
 enum Memo<'a, P: SignatureProvider<'a>> {
     Pass(DigestMemo<'a, P>),
     Borrowed(&'a DigestMemo<'a, P>),
+    Group(OwnedVec<&'a DigestMemo<'a, P>>),
 }
 
 impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
@@ -370,12 +371,102 @@ impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
         })
     }
 
-    /// Completed outputs for this single pass, including original request ordinals.
+    /// Binds complete file passes to one detached message. The caller selects
+    /// the expected file stamp. No acquisition or provider callback occurs.
+    ///
+    /// # Errors
+    /// Refuses empty lists, carried content, foreign stamps, providers or
+    /// readers, and insufficient work or storage.
+    pub fn detached_passes<D: Copy + Eq, G: Copy + Eq>(
+        message: &'a Metadata<'a>,
+        stamp: Stamp<D, G>,
+        passes: &'a [RangeDigest<'a, P, D, G>],
+        parent: &Reader<'a>,
+    ) -> crate::Result<Self> {
+        Self::bind_passes(message, stamp, None, passes, parent)
+    }
+
+    /// Binds logical payload passes to the message that produced this metadata.
+    /// The original stamp and carrying OCTET STRING span must both agree.
+    ///
+    /// # Errors
+    /// Refuses empty lists, whole files, detached or foreign inputs, mixed
+    /// providers, and insufficient work or storage.
+    pub fn ranged_passes<S: RangeSource>(
+        message: &'a Metadata<'a>,
+        signed: &ranged::Message<'_, S>,
+        passes: &'a [RangeDigest<'a, P, S::Document, S::Generation>],
+        parent: &Reader<'a>,
+    ) -> crate::Result<Self> {
+        if !signed.produced(message) {
+            return Err(foreign(message));
+        }
+        let payload = signed.payload().ok_or_else(|| foreign(message))?;
+        Self::bind_passes(
+            message,
+            payload.stamp(),
+            Some(payload.span()),
+            passes,
+            parent,
+        )
+    }
+
+    fn bind_passes<D: Copy + Eq, G: Copy + Eq>(
+        message: &'a Metadata<'a>,
+        stamp: Stamp<D, G>,
+        payload: Option<structured_asn1::Span>,
+        passes: &'a [RangeDigest<'a, P, D, G>],
+        parent: &Reader<'a>,
+    ) -> crate::Result<Self> {
+        message.require_session(parent, CONTENT)?;
+        let work = parent.execution();
+        let at = message.content_span().start;
+        let refused = |cause| Error::resource(cause, CONTENT, at);
+        work.charge_work(1).map_err(refused)?;
+        let first = passes.first().ok_or_else(|| foreign(message))?.memo();
+        if message.is_detached() != payload.is_none() {
+            return Err(foreign(message));
+        }
+        let mut count = 0;
+        let mut selected = first;
+        for pass in passes {
+            work.charge_work(1).map_err(refused)?;
+            if pass.stamp() != stamp || pass.payload != payload {
+                return Err(foreign(message));
+            }
+            if !core::ptr::eq(first.provider(), pass.memo().provider()) {
+                return Err(Error::schema(ErrorCode::ProviderMismatch, CONTENT, at));
+            }
+            if !pass.memo().is_empty() {
+                count += 1;
+                selected = pass.memo();
+            }
+        }
+        // Empty passes cannot supply a comparison digest for a later reread.
+        let memo = if count <= 1 {
+            Memo::Borrowed(selected)
+        } else {
+            let mut group = work.vector();
+            group.try_reserve_exact(count).map_err(refused)?;
+            work.charge_work(passes.len() as u64).map_err(refused)?;
+            for pass in passes {
+                if !pass.memo().is_empty() {
+                    group.try_push(pass.memo()).map_err(refused)?;
+                }
+            }
+            Memo::Group(group.into_owned())
+        };
+        Ok(Self { message, memo })
+    }
+
+    /// The first nonempty pass (first if all are empty), with its own request
+    /// ordinals. Use [`Self::find`] for identity lookup across every pass.
     #[must_use]
     pub fn memo(&self) -> &DigestMemo<'a, P> {
         match &self.memo {
             Memo::Pass(memo) => memo,
             Memo::Borrowed(memo) => memo,
+            Memo::Group(group) => group[0],
         }
     }
 
@@ -422,7 +513,23 @@ impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
         let Some(identity) = AsnDigest::<'a>::identity(self.memo().provider(), algorithm) else {
             return Ok(None);
         };
-        self.memo().find(&identity, execution).map_err(digest_error)
+        self.lookup(&identity, execution)
+    }
+
+    fn lookup<W: Work>(
+        &self,
+        identity: &P::Identity,
+        execution: &W,
+    ) -> Result<Option<&DigestOutput<'a, P>>, CheckError<P::Error>> {
+        if let Memo::Group(group) = &self.memo {
+            for memo in group {
+                if let Some(output) = memo.find(identity, execution).map_err(digest_error)? {
+                    return Ok(Some(output));
+                }
+            }
+            return Ok(None);
+        }
+        self.memo().find(identity, execution).map_err(digest_error)
     }
 
     pub(crate) fn provider(&self) -> &'a P {

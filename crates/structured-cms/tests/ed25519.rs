@@ -55,41 +55,61 @@ struct Raw<'a> {
     input: Option<OwnedVec<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hash {
+    Sha512,
+    Sha3,
+}
+
+enum State {
+    Sha512(Sha512),
+    Sha3(sha3::Sha3_512),
+}
+
 impl<'a> structured_asn1::digest::Digest<'a> for Oracle {
-    type Identity = ();
-    type State = Sha512;
+    type Identity = Hash;
+    type State = State;
     type Output = [u8; 64];
     type Error = Failure;
 
-    fn width(&self, (): &()) -> Option<usize> {
+    fn width(&self, _: &Hash) -> Option<usize> {
         Some(64)
     }
 
-    fn compare<W: Work>(&self, (): &(), (): &(), work: &W) -> Result<Ordering, Failure> {
+    fn compare<W: Work>(&self, left: &Hash, right: &Hash, work: &W) -> Result<Ordering, Failure> {
         work.charge_work(1)?;
-        Ok(Ordering::Equal)
+        Ok(left.cmp(right))
     }
 
-    fn start<W: Work>(&'a self, (): &(), work: &W) -> Result<Resolution<Sha512>, Failure> {
+    fn start<W: Work>(&'a self, hash: &Hash, work: &W) -> Result<Resolution<State>, Failure> {
         work.charge_work(128)?;
         self.digest_starts.set(self.digest_starts.get() + 1);
-        Ok(Resolution::Supported(Sha512::new()))
+        Ok(Resolution::Supported(match hash {
+            Hash::Sha512 => State::Sha512(Sha512::new()),
+            Hash::Sha3 => State::Sha3(sha3::Sha3_512::new()),
+        }))
     }
 
-    fn update<W: Work>(&self, state: &mut Sha512, bytes: &[u8], work: &W) -> Result<(), Failure> {
+    fn update<W: Work>(&self, state: &mut State, bytes: &[u8], work: &W) -> Result<(), Failure> {
         work.charge_work(bytes.len() as u64 + 128)?;
-        state.update(bytes);
+        match state {
+            State::Sha512(hash) => hash.update(bytes),
+            State::Sha3(hash) => hash.update(bytes),
+        }
         Ok(())
     }
 
-    fn finish<W: Work>(&self, state: Sha512, work: &W) -> Result<[u8; 64], Failure> {
+    fn finish<W: Work>(&self, state: State, work: &W) -> Result<[u8; 64], Failure> {
         work.charge_work(256)?;
-        Ok(state.finalize().into())
+        Ok(match state {
+            State::Sha512(hash) => hash.finalize().into(),
+            State::Sha3(hash) => hash.finalize().into(),
+        })
     }
 
     fn matches<W: Work>(
         &self,
-        (): &(),
+        _: &Hash,
         output: &[u8; 64],
         expected: &[u8],
         work: &W,
@@ -100,10 +120,14 @@ impl<'a> structured_asn1::digest::Digest<'a> for Oracle {
 }
 
 impl AsnDigest<'_> for Oracle {
-    fn identity(&self, algorithm: Algorithm) -> Option<()> {
+    fn identity(&self, algorithm: Algorithm) -> Option<Hash> {
         self.digest_resolutions
             .set(self.digest_resolutions.get() + 1);
-        (algorithm == Algorithm::Sha512).then_some(())
+        match algorithm {
+            Algorithm::Sha512 => Some(Hash::Sha512),
+            Algorithm::Sha3_512 => Some(Hash::Sha3),
+            _ => None,
+        }
     }
 }
 
@@ -114,13 +138,14 @@ impl<'a> SignatureProvider<'a> for Oracle {
     fn resolve_signature(
         &'a self,
         identifier: AlgorithmIdentifier<'a>,
-        (): &(),
+        hash: &Hash,
         key: EffectiveKey<'a>,
         _encoding: Encoding,
         parent: &Reader<'a>,
     ) -> Result<Resolution<SignatureMode<()>>, Failure> {
         parent.execution().charge_work(64)?;
-        if identifier.algorithm().as_bytes() != ED25519
+        if *hash != Hash::Sha512
+            || identifier.algorithm().as_bytes() != ED25519
             || key.key().algorithm().algorithm().as_bytes() != ED25519
         {
             return Ok(Resolution::Unsupported);
@@ -194,7 +219,7 @@ impl<'a> SignatureProvider<'a> for Oracle {
         (): &(),
         _key: EffectiveKey<'a>,
         _signature: &Octets<'a>,
-        _digest: Prehash<'_, '_, Self, ()>,
+        _digest: Prehash<'_, '_, Self, Hash>,
         _work: &W,
     ) -> Result<SignatureAnswer, Failure> {
         Err(Failure::Prehash)

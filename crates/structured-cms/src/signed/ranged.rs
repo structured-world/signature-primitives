@@ -48,7 +48,7 @@ impl<E> Error<E> {
         Self::Message(crate::Error::schema(code, field, offset))
     }
 
-    fn acquisition(error: InputError<E>, field: &'static str) -> Self {
+    pub(crate) fn acquisition(error: InputError<E>, field: &'static str) -> Self {
         match error {
             InputError::Resource { range, cause } => {
                 Self::Message(crate::Error::resource(cause, field, range.start))
@@ -426,6 +426,10 @@ pub struct Payload<'a, S: RangeSource> {
 }
 
 impl<S: RangeSource> Payload<'_, S> {
+    pub(crate) fn stamp(&self) -> Stamp<S::Document, S::Generation> {
+        self.stamp
+    }
+
     /// Acquires in reads of at most `page` octets instead of the page the
     /// message was read with. One page is held during a pass.
     #[must_use]
@@ -534,8 +538,25 @@ impl<S: RangeSource> AsyncSource for Original<'_, S> {
         let refused = |error| Error::acquisition(error, ENVELOPE);
         let work = execution.execution_for(self.parser);
         let span = self.span;
-        let mut window =
+        let window =
             Window::paged(self.source, self.stamp, span, work, self.page).map_err(refused)?;
+        OriginalBytes(window).stream(receiver, execution).await
+    }
+}
+
+pub(crate) struct OriginalBytes<'a, S: RangeSource>(pub(crate) Window<'a, S>);
+
+impl<S: RangeSource> AsyncSource for OriginalBytes<'_, S> {
+    type Error = Error<S::Error>;
+
+    async fn stream<'q, W: Work + 'q, R: Receiver + 'q>(
+        &'q mut self,
+        receiver: &'q mut R,
+        _: &'q W,
+    ) -> Result<(), Self::Error> {
+        let refused = |error| Error::acquisition(error, ENVELOPE);
+        let window = &mut self.0;
+        let span = window.bounds();
         let mut offset = span.start;
         while offset < span.end() {
             let chunk = window.chunk_at(offset, span.end()).await.map_err(refused)?;

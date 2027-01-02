@@ -45,6 +45,7 @@ impl Oracle {
         Self {
             crypto: Hashes {
                 rsa_signer: Some(dir.join("leaf.key")),
+                ..Hashes::default()
             },
             dir,
             date: Cell::new(TIME + 60),
@@ -352,6 +353,7 @@ fn rust_extend(
     let document = Document::read(&original, payload, &memory()).unwrap();
     let crypto = Hashes {
         rsa_signer: Some(oracle.dir.join("leaf.key")),
+        ..Hashes::default()
     };
     let request = Augment {
         signature: 0,
@@ -380,6 +382,7 @@ fn requires_new_archive_material(oracle: &mut Oracle, source: &Path) {
     };
     let crypto = Hashes {
         rsa_signer: Some(oracle.dir.join("leaf.key")),
+        ..Hashes::default()
     };
     // The existing signer and signature timestamp have complete material.
     // The same service refuses completeness only when the new TSA participates.

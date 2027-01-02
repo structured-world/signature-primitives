@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.0](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.37.6...structured-jades-v0.38.0) - 2027-01-02
+
+### Added
+
+- *(cades)* [**breaking**] reuse digests and check counters ([#518](https://github.com/structured-world/signature-primitives/pull/518))
+
 ## [0.37.6](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.37.5...structured-jades-v0.37.6) - 2027-01-02
 
 ### Fixed

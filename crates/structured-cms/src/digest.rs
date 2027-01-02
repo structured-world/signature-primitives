@@ -345,8 +345,11 @@ impl<'a, P: Digest<'a>> DigestBatch<'a, P> {
                 self.at,
             )?;
         }
-        self.finish(outputs, execution)
-            .map_err(StreamError::Callback)
+        let mut memo = self
+            .finish(outputs, execution)
+            .map_err(StreamError::Callback)?;
+        memo.per_request = true;
+        Ok(memo)
     }
 
     pub(crate) fn feed<W: Work>(
@@ -392,6 +395,7 @@ impl<'a, P: Digest<'a>> DigestBatch<'a, P> {
                 .map_err(refusal)?;
         }
         Ok(DigestMemo {
+            per_request: false,
             provider: self.provider,
             outputs: outputs.into_owned(),
             mapping: self.mapping,
@@ -458,9 +462,19 @@ impl<'a, P: Digest<'a>> Sink for BatchSink<'_, 'a, P> {
 }
 
 /// Immutable completed outputs, sorted by the selected provider's full identity.
-pub struct DigestMemo<'a, P: Digest<'a>> {
+///
+/// The stored types are explicit so a session's provider borrow can shorten
+/// to a document borrow when both use the same identity and output types.
+pub struct DigestMemo<
+    'a,
+    P: Digest<'a>,
+    I = <P as Digest<'a>>::Identity,
+    O = <P as Digest<'a>>::Output,
+> {
+    // run_requests can provide a different preimage for each identity.
+    pub(crate) per_request: bool,
     provider: &'a P,
-    outputs: OwnedVec<DigestOutput<'a, P>>,
+    outputs: OwnedVec<Finalized<'a, P, I, O>>,
     mapping: Option<OwnedVec<usize>>,
     field: &'static str,
     at: u64,
@@ -567,6 +581,18 @@ impl<'a, P: Digest<'a>> DigestMemo<'a, P> {
         else {
             return Ok(None);
         };
+        self.related(existing, source, execution, field, at)
+            .map(Some)
+    }
+
+    pub(crate) fn related<'m, S: Source, W: Work>(
+        &'m self,
+        existing: &'m DigestOutput<'a, P>,
+        source: &mut S,
+        execution: &W,
+        field: &'static str,
+        at: u64,
+    ) -> PassResult<RelatedDigest<'m, 'a, P>, S::Error, P::Error> {
         let identity = existing.identity();
         let state =
             started(self.provider.start(identity, execution)).map_err(StreamError::Callback)?;
@@ -578,11 +604,11 @@ impl<'a, P: Digest<'a>> DigestMemo<'a, P> {
             execution,
             (field, at),
         )?;
-        Ok(Some(RelatedDigest {
+        Ok(RelatedDigest {
             provider: self.provider,
             identity,
             output,
-        }))
+        })
     }
 
     pub(crate) fn provider(&self) -> &'a P {

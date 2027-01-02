@@ -2,8 +2,8 @@
 
 use super::{Batch, CheckError, Checked, Outcome, PassError, digest_error};
 use crate::digest::{DigestMemo, DigestOutput};
-use crate::prepare::ResolvedSigner;
-use crate::provider::SignatureProvider;
+use crate::prepare::{ResolvedBinding, ResolvedSigner};
+use crate::provider::{SignatureMode, SignatureProvider};
 use crate::signed::{Metadata, ranged};
 use crate::stream::{AsyncSource, Source, StreamError};
 use crate::{Error, ErrorCode, SignedData};
@@ -21,6 +21,23 @@ pub enum ContentMode {
     Carried,
     /// An explicit caller source for a `SignedData` WITHOUT eContent.
     Detached,
+}
+
+/// Why a completed pass could not serve the selected signers.
+#[derive(Debug)]
+pub enum ReuseError<E> {
+    /// The pass lacks this signer's full digest identity.
+    MissingDigest {
+        /// Original signer location.
+        signer: u64,
+    },
+    /// The provider needs the original payload, not a prehash.
+    RawPayload {
+        /// Original signer location.
+        signer: u64,
+    },
+    /// A processing, provenance or provider refusal.
+    Check(CheckError<E>),
 }
 
 /// Existing verification driver plus the exact original source association.
@@ -51,32 +68,7 @@ impl<'operation, 'a, P: SignatureProvider<'a>> DocumentBatch<'operation, 'a, P> 
         mode: ContentMode,
         parent: &'operation Reader<'a>,
     ) -> Result<Self, CheckError<P::Error>> {
-        message
-            .require_session(parent, CONTENT)
-            .map_err(CheckError::Processing)?;
-        let execution = parent.execution();
-        execution.charge_work(1).map_err(|cause| {
-            CheckError::Processing(Error::resource(
-                cause,
-                CONTENT,
-                message.content_span().start,
-            ))
-        })?;
-        if (mode == ContentMode::Detached) != message.is_detached() {
-            return Err(CheckError::Processing(foreign(message)));
-        }
-        for request in &requests {
-            execution.charge_work(1).map_err(|cause| {
-                CheckError::Processing(Error::resource(
-                    cause,
-                    CONTENT,
-                    request.signer().span().start,
-                ))
-            })?;
-            message
-                .require_signer(request.signer(), "signedData.signerInfos")
-                .map_err(CheckError::Processing)?;
-        }
+        let execution = Self::admit(message, &requests, mode, parent)?;
         let refusal = |cause| {
             CheckError::Processing(Error::resource(
                 cause,
@@ -104,6 +96,135 @@ impl<'operation, 'a, P: SignatureProvider<'a>> DocumentBatch<'operation, 'a, P> 
             batch,
             mode,
             execution,
+        })
+    }
+
+    fn admit(
+        message: &'a Metadata<'a>,
+        requests: &[ResolvedSigner<'a, P>],
+        mode: ContentMode,
+        parent: &'operation Reader<'a>,
+    ) -> Result<Execution<'operation>, CheckError<P::Error>> {
+        message
+            .require_session(parent, CONTENT)
+            .map_err(CheckError::Processing)?;
+        let execution = parent.execution();
+        execution.charge_work(1).map_err(|cause| {
+            CheckError::Processing(Error::resource(
+                cause,
+                CONTENT,
+                message.content_span().start,
+            ))
+        })?;
+        if (mode == ContentMode::Detached) != message.is_detached() {
+            return Err(CheckError::Processing(foreign(message)));
+        }
+        for request in requests {
+            execution.charge_work(1).map_err(|cause| {
+                CheckError::Processing(Error::resource(
+                    cause,
+                    CONTENT,
+                    request.signer().span().start,
+                ))
+            })?;
+            message
+                .require_signer(request.signer(), "signedData.signerInfos")
+                .map_err(CheckError::Processing)?;
+        }
+        Ok(execution)
+    }
+
+    /// Verify fresh signer requests without acquiring or hashing the payload.
+    ///
+    /// Use [`ContentDigests::detached`] for a selected external file. For
+    /// carried data retain the receipt from [`Self::run_carried`] or
+    /// [`Self::run_ranged`], optionally prepared with just the wanted digests.
+    /// Signed attributes still use their original, independent signature input.
+    ///
+    /// # Errors
+    /// Missing inputs and raw direct signatures require a payload pass.
+    /// Foreign requests, resource refusals and provider errors return no checks.
+    pub fn check_digests(
+        digests: &ContentDigests<'a, P>,
+        requests: OwnedVec<ResolvedSigner<'a, P>>,
+        parent: &'operation Reader<'a>,
+    ) -> Result<DocumentChecks<'a>, ReuseError<P::Error>> {
+        let message = digests.message;
+        let mode = if message.is_detached() {
+            ContentMode::Detached
+        } else {
+            ContentMode::Carried
+        };
+        let execution = Self::admit(message, &requests, mode, parent).map_err(ReuseError::Check)?;
+        let provider = digests.provider();
+        let memo = digests.memo();
+        let refusal = |cause| {
+            ReuseError::Check(CheckError::Processing(Error::resource(
+                cause,
+                CONTENT,
+                message.content_span().start,
+            )))
+        };
+        for request in &requests {
+            execution.charge_work(1).map_err(refusal)?;
+            let signer = request.signer().span().start;
+            if !core::ptr::eq(provider, request.provider()) {
+                return Err(ReuseError::Check(CheckError::Processing(Error::schema(
+                    ErrorCode::ProviderMismatch,
+                    CONTENT,
+                    signer,
+                ))));
+            }
+            if matches!(request.signature(), SignatureMode::Raw(_))
+                && matches!(request.binding(), ResolvedBinding::Direct)
+            {
+                return Err(ReuseError::RawPayload { signer });
+            }
+        }
+        let mut checks = execution.vector();
+        checks.try_reserve_exact(requests.len()).map_err(refusal)?;
+        execution
+            .charge_work(core::mem::size_of_val(&*requests) as u64)
+            .map_err(refusal)?;
+        for request in requests {
+            execution.charge_work(1).map_err(refusal)?;
+            let parts = request.into_parts();
+            let payload = memo
+                .find(&parts.digest, &execution)
+                .map_err(|error| ReuseError::Check(digest_error(error)))?
+                .ok_or(ReuseError::MissingDigest {
+                    signer: parts.signer.span().start,
+                })?;
+            let verification = match parts.signature {
+                SignatureMode::Raw(identity) => super::Verification::RawAttributes(
+                    provider
+                        .start_raw(&identity, parts.key, parts.signer.signature(), &execution)
+                        .map_err(|error| ReuseError::Check(CheckError::Callback(error)))?,
+                ),
+                SignatureMode::Prehashed(identity) => super::Verification::Prehashed(identity),
+            };
+            let (content, signature) = super::check_digest(
+                parts.signer,
+                parts.key,
+                &parts.binding,
+                verification,
+                memo,
+                payload,
+                &execution,
+            )
+            .map_err(ReuseError::Check)?;
+            checks
+                .try_push(Checked {
+                    signer: parts.signer,
+                    key: parts.key,
+                    content,
+                    signature,
+                })
+                .map_err(refusal)?;
+        }
+        Ok(DocumentChecks {
+            message,
+            checks: checks.into_owned(),
         })
     }
 
@@ -198,7 +319,10 @@ fn receipts<'a, P: SignatureProvider<'a>>(
 ) -> Receipts<'a, P> {
     (
         DocumentChecks { message, checks },
-        ContentDigests { message, memo },
+        ContentDigests {
+            message,
+            memo: Memo::Pass(memo),
+        },
     )
 }
 
@@ -209,10 +333,52 @@ fn receipts<'a, P: SignatureProvider<'a>>(
 /// octets read as another message do not make it that message's receipt.
 pub struct ContentDigests<'a, P: SignatureProvider<'a>> {
     message: &'a Metadata<'a>,
-    pub(super) memo: DigestMemo<'a, P>,
+    memo: Memo<'a, P>,
+}
+
+enum Memo<'a, P: SignatureProvider<'a>> {
+    Pass(DigestMemo<'a, P>),
+    Borrowed(&'a DigestMemo<'a, P>),
 }
 
 impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
+    /// Select one completed external file pass as this detached message's input.
+    ///
+    /// The caller selects the file. All outputs must come from one common
+    /// stream. The original account retains storage and the provider is fixed
+    /// by the memo. No bytes are copied or provider operations performed.
+    ///
+    /// # Errors
+    /// Carried messages and algorithm-dependent `run_requests` passes cannot
+    /// be attached. A foreign reader or exhausted account is refused.
+    pub fn detached(
+        message: &'a Metadata<'a>,
+        memo: &'a DigestMemo<'a, P>,
+        parent: &Reader<'a>,
+    ) -> crate::Result<Self> {
+        message.require_session(parent, CONTENT)?;
+        parent
+            .execution()
+            .charge_work(1)
+            .map_err(|cause| Error::resource(cause, CONTENT, message.content_span().start))?;
+        if !message.is_detached() || memo.per_request {
+            return Err(foreign(message));
+        }
+        Ok(Self {
+            message,
+            memo: Memo::Borrowed(memo),
+        })
+    }
+
+    /// Completed outputs for this single pass, including original request ordinals.
+    #[must_use]
+    pub fn memo(&self) -> &DigestMemo<'a, P> {
+        match &self.memo {
+            Memo::Pass(memo) => memo,
+            Memo::Borrowed(memo) => memo,
+        }
+    }
+
     /// The document whose content this pass consumed.
     #[must_use]
     pub fn message(&self) -> &'a Metadata<'a> {
@@ -229,7 +395,7 @@ impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
         if !core::ptr::addr_eq(message, self.message) {
             return Err(foreign(message));
         }
-        if !core::ptr::eq(provider, self.memo.provider()) {
+        if !core::ptr::eq(provider, self.memo().provider()) {
             return Err(Error::schema(
                 ErrorCode::ProviderMismatch,
                 CONTENT,
@@ -253,14 +419,14 @@ impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
     ) -> Result<Option<&DigestOutput<'a, P>>, CheckError<P::Error>> {
         self.require(message, provider)
             .map_err(CheckError::Processing)?;
-        let Some(identity) = AsnDigest::<'a>::identity(self.memo.provider(), algorithm) else {
+        let Some(identity) = AsnDigest::<'a>::identity(self.memo().provider(), algorithm) else {
             return Ok(None);
         };
-        self.memo.find(&identity, execution).map_err(digest_error)
+        self.memo().find(&identity, execution).map_err(digest_error)
     }
 
     pub(crate) fn provider(&self) -> &'a P {
-        self.memo.provider()
+        self.memo().provider()
     }
 }
 

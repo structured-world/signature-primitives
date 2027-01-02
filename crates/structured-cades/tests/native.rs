@@ -188,19 +188,39 @@ fn real_root_receipts_and_credential_preflight_cannot_promote_invalid_fields() {
             &parent,
         )
         .unwrap();
-        let (checks, _) = if mode == 3 {
+        let (checks, digests) = if mode == 3 {
             batch
                 .run_detached(&mut [b"sa".as_slice(), b"mple".as_slice()])
                 .unwrap()
         } else {
             batch.run_carried(&data).unwrap()
         };
+        // A later validation checks the signed attributes again from the
+        // same receipt and can bind the resulting signer in CAdES.
+        let prepare::Preparation::Ready(again) = prepare::resolve(
+            &oracle,
+            selected,
+            path.target().key(),
+            &parent,
+            Scope::Content(oid::DATA),
+        )
+        .unwrap() else {
+            panic!("original signer")
+        };
+        let mut repeated = work.vector();
+        repeated.try_push(again).unwrap();
+        let replay =
+            DocumentBatch::check_digests(&digests, repeated.into_owned(), &parent).unwrap();
+        assert_eq!(
+            replay.checks()[0].signature(),
+            checks.checks()[0].signature()
+        );
         let document = Document::new(&data, &parent).unwrap();
         let prepared = Preparation::read(&document, selected, Level::Basic, &parent).unwrap();
         let binding = basic::bind(
             &prepared,
-            &checks,
-            &checks.checks()[0],
+            &replay,
+            &replay.checks()[0],
             leaf,
             Some(&path),
             &oracle,
@@ -221,6 +241,24 @@ fn real_root_receipts_and_credential_preflight_cannot_promote_invalid_fields() {
         })
         .unwrap();
         if mode == 5 {
+            // Missing trust must not mask a wrong-parent grandchild.
+            let untrusted = counters::bind(&prepared, &parent, |context| {
+                context.check(&oracle, leaf, None)
+            })
+            .unwrap();
+            assert!(untrusted.paths().is_none());
+            let first = untrusted.values()[0].as_ref().unwrap();
+            assert!(matches!(
+                first.outcome(),
+                counters::Outcome::PathUnavailable
+            ));
+            assert_eq!(first.restrictions(), Some(basic::PathRestriction::Unstated));
+            let second = untrusted.values()[1].as_ref().unwrap();
+            assert!(matches!(second.outcome(), counters::Outcome::Differs));
+            assert!(matches!(
+                second.content(),
+                Some(structured_cms::verify::ContentAgreement::Differs)
+            ));
             assert_eq!(counter_checks.values().len(), 2);
             assert!(matches!(
                 counter_checks.values()[0].as_ref().unwrap().outcome(),

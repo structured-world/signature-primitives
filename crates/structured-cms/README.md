@@ -58,6 +58,20 @@ them with another is an error. A later check that has to read detached content a
 takes it through `ContentDigests::reread`, which refuses octets other than those of
 the first pass. An interrupted pass returns neither.
 
+For a detached signature, hash each candidate file once with
+`DigestBatch::run` or `run_async`. Select a file and borrow its single memo
+with `ContentDigests::detached`. Keep all needed identities in that pass.
+Separate memos have no common source identity, and `run_requests` can hash
+different inputs. For carried content, retain the original `ContentDigests`
+from `run_carried` or `run_ranged`, even when the initial signer list is empty.
+
+`DocumentBatch::check_digests` accepts fresh resolved signer requests and
+the retained receipt. It checks full identities under the same provider,
+without starting a payload hash or acquiring the file. It still verifies
+the original signed attributes. `ReuseError::MissingDigest` and
+`ReuseError::RawPayload` mean the pass cannot serve a signer. Neither
+is a negative signature result.
+
 ## Constructing timestamp requests
 
 `timestamp::NewRequest::encode_der` encodes an RFC3161 request over an original

@@ -377,6 +377,125 @@ fn document_mode_is_checked_before_states_and_detached_input_is_explicit() {
     assert_eq!(oracle.verifications.get(), 1);
 }
 
+#[test]
+fn a_completed_file_serves_repeated_direct_prehash_checks() {
+    // The RFC 6979 signature covers the file itself. No digest state may
+    // start during selection or either later verification.
+    use structured_cms::digest::DigestBatch;
+    use verify::{ContentDigests, DocumentBatch, ReuseError};
+    let (encoded, key, oracle) = document_fixture(None, 1);
+    let (carried, _, other) = document_fixture(Some(b"sample"), 1);
+    let memory = Memory::new(Arc::new(MemoryAccount::new(1 << 20, 16 << 20)));
+    let parser = Parser::ber(memory.clone());
+    let data = structured_cms::SignedData::read(&parser, &encoded, 400).unwrap();
+    let attached = structured_cms::SignedData::read(&parser, &carried, 400).unwrap();
+    let parent = parser.read(&[], 0).unwrap();
+    let mut reader = parser.read(&key, 900).unwrap();
+    let element = reader.next_element().unwrap().unwrap();
+    let key = PublicKeyInfo::read_element(&reader, &element, "key").unwrap();
+    let work = parent.execution();
+    let requests = || {
+        let prepare::Preparation::Ready(ready) = prepare::resolve(
+            &oracle,
+            &data.signers()[0],
+            EffectiveKey::standing(key),
+            &parent,
+            binding::Scope::Content(oid::DATA),
+        )
+        .unwrap() else {
+            panic!("real P-256 signer")
+        };
+        let mut requests = work.vector();
+        requests.try_push(ready).unwrap();
+        requests.into_owned()
+    };
+    let mut identities = work.vector();
+    identities.try_push(()).unwrap();
+    let pass = DigestBatch::prepare(&oracle, identities.into_owned(), &work, "file", 0).unwrap();
+    let memo = pass.run(&mut [b"sample".as_slice()], &work).unwrap();
+    let empty = [&oracle, &other].map(|provider| {
+        DigestBatch::prepare(provider, work.vector().into_owned(), &work, "file", 0)
+            .unwrap()
+            .run(&mut [b"sample".as_slice()], &work)
+            .unwrap()
+    });
+    assert!(ContentDigests::detached(attached.metadata(), &memo, &parent).is_err());
+    let content = ContentDigests::detached(data.metadata(), &memo, &parent).unwrap();
+    assert!(core::ptr::eq(content.memo(), &raw const memo));
+    let held = memory.used();
+    for _ in 0..2 {
+        let checks = DocumentBatch::check_digests(&content, requests(), &parent).unwrap();
+        let checked = &checks.checks()[0];
+        checks.require(data.metadata(), checked, &work).unwrap();
+        assert_eq!(checked.signature(), Some(SignatureAnswer::Valid));
+    }
+    assert_eq!(memory.used(), held);
+    assert_eq!(oracle.starts.get(), 1);
+    assert_eq!(oracle.verifications.get(), 2);
+    for (provider, pass) in [&oracle, &other].into_iter().zip(&empty) {
+        let absent = ContentDigests::detached(data.metadata(), pass, &parent).unwrap();
+        let result = DocumentBatch::check_digests(&absent, requests(), &parent);
+        if core::ptr::eq(provider, &raw const oracle) {
+            assert!(matches!(result, Err(ReuseError::MissingDigest { .. })));
+        } else {
+            assert!(
+                matches!(result, Err(ReuseError::Check(verify::CheckError::Processing(error)))
+                if error.code() == structured_cms::ErrorCode::ProviderMismatch)
+            );
+        }
+    }
+    let ready = requests();
+    memory
+        .charge_work(u64::try_from(memory.work_remaining()).unwrap())
+        .unwrap();
+    assert!(
+        matches!(DocumentBatch::check_digests(&content, ready, &parent),
+        Err(ReuseError::Check(verify::CheckError::Processing(error))) if error.is_resource())
+    );
+    assert_eq!(oracle.verifications.get(), 2);
+}
+
+#[test]
+fn derived_inputs_are_not_a_detached_file() {
+    // An algorithm-dependent preimage carries no common-stream guarantee.
+    struct Derived;
+    impl structured_cms::digest::RequestSource<'_, Oracle> for Derived {
+        type Error = structured_cms::stream::Refused;
+        fn stream_request<W: Work>(
+            &mut self,
+            _: usize,
+            _: &Oracle,
+            (): &(),
+            out: &mut impl structured_cms::stream::Receiver,
+            _: &W,
+        ) -> Result<(), Self::Error> {
+            out.write(b"sample")
+        }
+    }
+    let (encoded, _, oracle) = document_fixture(None, 1);
+    let memory = Memory::new(Arc::new(MemoryAccount::new(1 << 20, 16 << 20)));
+    let parser = Parser::ber(memory);
+    let data = structured_cms::SignedData::read(&parser, &encoded, 400).unwrap();
+    let parent = parser.read(&[], 0).unwrap();
+    let work = parent.execution();
+    let mut ids = work.vector();
+    ids.try_push(()).unwrap();
+    let memo = structured_cms::digest::DigestBatch::prepare(
+        &oracle,
+        ids.into_owned(),
+        &work,
+        "derived",
+        0,
+    )
+    .unwrap()
+    .run_requests(&mut Derived, &work)
+    .unwrap();
+    assert!(
+        matches!(verify::ContentDigests::detached(data.metadata(), &memo, &parent),
+        Err(error) if error.code() == structured_cms::ErrorCode::InvalidLocation)
+    );
+}
+
 fn check(message: &[u8], null: bool) -> SignatureAnswer {
     // RFC6979 AppendixA.2.5 public key and SHA256("sample") signature.
     // https://www.rfc-editor.org/rfc/rfc6979#appendix-A.2.5

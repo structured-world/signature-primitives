@@ -4,17 +4,20 @@ use super::*;
 use p256::ecdsa::{Signature, signature::hazmat::PrehashSigner};
 use sha2::{Digest, Sha256};
 
-fn signer_with_restrictions(leaf_bytes: &[u8], key: &SigningKey) -> Vec<u8> {
+fn signer_with_restrictions(
+    leaf_bytes: &[u8],
+    key: &SigningKey,
+    parent_signature: Option<&[u8]>,
+) -> Vec<u8> {
     let ids = [
         tlv(0x30, &tlv(4, &Sha256::digest(leaf_bytes))),
         tlv(0x30, &tlv(4, &[9; 32])),
     ]
     .concat();
-    let mut attributes = [
-        attribute(oid::CONTENT_TYPE.as_bytes(), &tlv(6, oid::DATA.as_bytes())),
+    let mut attributes = vec![
         attribute(
             oid::MESSAGE_DIGEST.as_bytes(),
-            &tlv(4, &Sha256::digest(b"sample")),
+            &tlv(4, &Sha256::digest(parent_signature.unwrap_or(b"sample"))),
         ),
         attribute(oid::SIGNING_TIME.as_bytes(), &tlv(23, b"260101000000Z")),
         attribute(
@@ -22,6 +25,12 @@ fn signer_with_restrictions(leaf_bytes: &[u8], key: &SigningKey) -> Vec<u8> {
             &tlv(0x30, &tlv(0x30, &ids)),
         ),
     ];
+    if parent_signature.is_none() {
+        attributes.push(attribute(
+            oid::CONTENT_TYPE.as_bytes(),
+            &tlv(6, oid::DATA.as_bytes()),
+        ));
+    }
     attributes.sort();
     let attrs = attributes.concat();
     let signature: Signature = key
@@ -50,7 +59,7 @@ fn certificate_anchor_is_not_an_ess_path_restriction_member() {
     let key = SigningKey::from_bytes((&[2; 32]).into()).unwrap();
     let root_bytes = certificate("Root", "Root", &root_key, &root_key, false);
     let leaf_bytes = certificate("Signer", "Root", &key, &root_key, false);
-    let encoded_signer = signer_with_restrictions(&leaf_bytes, &key);
+    let encoded_signer = signer_with_restrictions(&leaf_bytes, &key, None);
     let bytes = message(
         oid::DATA.as_bytes(),
         Some(b"sample"),
@@ -126,4 +135,65 @@ fn certificate_anchor_is_not_an_ess_path_restriction_member() {
     .unwrap();
     assert_eq!(binding.restrictions(), basic::PathRestriction::Matches);
     assert!(binding.is_bound());
+}
+
+#[test]
+fn integrity_without_a_path_keeps_the_signed_restriction() {
+    // Both signatures are real. No issuer or anchor is supplied, so the
+    // second ESS identifier cannot be checked against a validation path.
+    let issuer = SigningKey::from_bytes((&[1; 32]).into()).unwrap();
+    let key = SigningKey::from_bytes((&[2; 32]).into()).unwrap();
+    let leaf = certificate("Signer", "Root", &key, &issuer, false);
+    let root = |unsigned: &[Vec<u8>]| {
+        signer(
+            Some(oid::DATA.as_bytes()),
+            b"sample",
+            &leaf,
+            &key,
+            &[],
+            unsigned,
+        )
+    };
+    let counter = signer_with_restrictions(&leaf, &key, Some(&signature_octets(&root(&[]))));
+    let signed = root(&[attribute(oid::COUNTERSIGNATURE.as_bytes(), &counter)]);
+    let bytes = message(
+        oid::DATA.as_bytes(),
+        Some(b"sample"),
+        &[leaf],
+        &[],
+        &[signed],
+    );
+    let parser = Parser::ber(memory());
+    let data = SignedData::read(&parser, &bytes, 400).unwrap();
+    let parent = parser.read(&[], 0).unwrap();
+    let document = Document::new(&data, &parent).unwrap();
+    let prepared = Preparation::read(&document, &data.signers()[0], Level::Basic, &parent).unwrap();
+    let oracle = Oracle::new();
+    let checks = counters::bind(&prepared, &parent, |context| {
+        context.check(&oracle, &data.certificates()[0], None)
+    })
+    .unwrap();
+    assert!(checks.paths().is_none());
+    let entry = checks.values()[0].as_ref().unwrap();
+    assert!(matches!(
+        entry.outcome(),
+        counters::Outcome::PathUnavailable
+    ));
+    assert_eq!(
+        entry.restrictions(),
+        Some(basic::PathRestriction::PathUnavailable)
+    );
+    assert!(entry.signing().is_some());
+    assert!(matches!(
+        entry.identifier(),
+        Some(structured_cms::directory::CertificateAgreement::Matches)
+    ));
+    assert!(matches!(
+        entry.content(),
+        Some(structured_cms::verify::ContentAgreement::Matches)
+    ));
+    assert_eq!(
+        entry.signature(),
+        Some(structured_cms::provider::SignatureAnswer::Valid)
+    );
 }

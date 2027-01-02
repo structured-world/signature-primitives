@@ -127,6 +127,119 @@ fn detached_passes_reuse_the_selected_file_only() {
 }
 
 #[test]
+fn empty_passes_mean_missing_input() {
+    // No algorithm was requested. This says nothing about the file's identity.
+    let parser = Parser::ber(memory());
+    let twin = fixture(Attached::Nested, true);
+    let file = File::new(&twin.bytes);
+    let signed = finish(Message::read(&file, &parser)).unwrap();
+    let metadata = signed.metadata().unwrap();
+    let parent = signed.reader().unwrap();
+    let detached = fixture(Attached::Absent, true);
+    let other = SignedData::read(&parser, &detached.bytes, 0).unwrap();
+    let empty: &[RangeDigest<'_, Oracle, u8, u8>] = &[];
+    let reads = file.reads.get();
+    for result in [
+        ContentDigests::detached_passes(other.metadata(), file.stamp(), empty, &parent),
+        ContentDigests::ranged_passes(&metadata, &signed, empty, &parent),
+    ] {
+        let Err(error) = result else {
+            panic!("no provider or digest")
+        };
+        assert_eq!(error.code(), ErrorCode::MissingField);
+        assert!(error.is_missing_digest());
+        assert!(error.is_terminal());
+        assert!(!error.is_resource());
+    }
+    assert_eq!(reads, file.reads.get());
+    assert!(
+        matches!(ContentDigests::detached_passes(&metadata, file.stamp(), empty, &parent),
+        Err(e) if e.code() == ErrorCode::InvalidLocation)
+    );
+    let work = parent.execution();
+    work.charge_work(work.work_remaining() as u64).unwrap();
+    assert!(
+        matches!(ContentDigests::ranged_passes(&metadata, &signed, empty, &parent),
+        Err(e) if e.is_resource())
+    );
+}
+
+fn saved<'a>(provider: &'a Oracle, bytes: &[u8]) -> Vec<RangeDigest<'a, Oracle, u8, u8>> {
+    let file = File::new(bytes);
+    let parser = Parser::ber(memory());
+    let signed = finish(Message::read(&file, &parser)).unwrap();
+    [Hash::Sha3, Hash::Sha512]
+        .into_iter()
+        .map(|hash| {
+            finish(batch(provider, hash).run_payload(signed.payload().unwrap(), &memory())).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn payload_receipts_survive_reopening_the_same_snapshot() {
+    // Drop the original message, parser, work and file handle. A second
+    // reading can append a repeated algorithm and use the earlier outputs.
+    let provider = oracle();
+    let twin = fixture(Attached::Nested, true);
+    let mut passes = saved(&provider, &twin.bytes);
+    let parser = Parser::ber(memory());
+    let file = File::new(&twin.bytes);
+    let signed = finish(Message::read(&file, &parser)).unwrap();
+    let message = signed.metadata().unwrap();
+    let reader = signed.reader().unwrap();
+    let content = joined(&SignedData::read(&parser, &twin.bytes, 0).unwrap());
+    let reads = file.reads.get();
+    let group = ContentDigests::ranged_passes(&message, &signed, &passes, &reader).unwrap();
+    check(&provider, &group, &reader, &content);
+    drop(group);
+    assert_eq!(file.reads.get(), reads);
+    passes.push(
+        finish(batch(&provider, Hash::Sha3).run_payload(signed.payload().unwrap(), &memory()))
+            .unwrap(),
+    );
+    let reads = file.reads.get();
+    let group = ContentDigests::ranged_passes(&message, &signed, &passes, &reader).unwrap();
+    check(&provider, &group, &reader, &content);
+    assert_eq!(file.reads.get(), reads);
+
+    file.generation.set(2);
+    let changed = finish(Message::read(&file, &parser)).unwrap();
+    let metadata = changed.metadata().unwrap();
+    assert!(
+        matches!(ContentDigests::ranged_passes(&metadata, &changed, &passes, &changed.reader().unwrap()),
+        Err(e) if e.code() == ErrorCode::InvalidLocation)
+    );
+}
+
+#[test]
+fn identical_stamp_does_not_replace_the_payload_span() {
+    // Simulate a broken source reusing a stamp. Move two bytes of BER
+    // framing from the empty segment to the outer OID length.
+    let provider = oracle();
+    let mut twin = fixture(Attached::Nested, true);
+    let passes = saved(&provider, &twin.bytes);
+    let empty = twin
+        .bytes
+        .windows(4)
+        .position(|w| w == [0x24, 0x80, 4, 0])
+        .unwrap()
+        + 2;
+    twin.bytes.drain(empty..empty + 2);
+    assert_eq!(&twin.bytes[..4], &[0x30, 0x80, 6, 9]);
+    twin.bytes.splice(3..4, [0x82, 0, 9]);
+    let file = File::new(&twin.bytes);
+    assert_eq!(file.stamp(), passes[0].stamp());
+    let parser = Parser::ber(memory());
+    let signed = finish(Message::read(&file, &parser)).unwrap();
+    let metadata = signed.metadata().unwrap();
+    assert!(
+        matches!(ContentDigests::ranged_passes(&metadata, &signed, &passes, &signed.reader().unwrap()),
+        Err(e) if e.code() == ErrorCode::InvalidLocation)
+    );
+}
+
+#[test]
 fn ranged_passes_keep_segments_separate_from_whole_file() {
     // A whole-file pass and a logical BER pass share the exact same stamp.
     let provider = oracle();
@@ -157,6 +270,54 @@ fn ranged_passes_keep_segments_separate_from_whole_file() {
         whole(&provider, &file, Hash::Sha512),
     ];
     assert!(ContentDigests::ranged_passes(&message, &signed, &mixed, &parent).is_err());
+}
+
+#[test]
+fn file_pass_preserves_the_original_cancellation() {
+    // A caller stopping acquisition must not look like missing evidence
+    // or an exhausted hash budget.
+    struct Cancelled;
+    impl RangeSource for Cancelled {
+        type Document = u8;
+        type Generation = u8;
+        type Error = &'static str;
+
+        fn stamp(&self) -> Stamp<u8, u8> {
+            Stamp {
+                snapshot: Snapshot {
+                    document: 1,
+                    generation: 1,
+                },
+                length: 1,
+            }
+        }
+
+        fn read_at<'q, W: Work + 'q>(
+            &'q self,
+            _: u64,
+            _: &'q mut [u8],
+            _: &'q W,
+        ) -> impl Future<Output = Result<usize, ReadError<Self::Error>>> + 'q {
+            core::future::ready(Err(ReadError::Cause("cancelled")))
+        }
+    }
+    let provider = oracle();
+    let parser = Parser::ber(memory());
+    let reader = parser.read(&[], 0).unwrap();
+    let result = finish(batch(&provider, Hash::Sha512).run_file(
+        &Cancelled,
+        Cancelled.stamp(),
+        NonZeroUsize::MIN,
+        reader.execution(),
+        &memory(),
+    ));
+    assert!(matches!(
+        result,
+        Err(StreamError::Source(Error::Source(InputError::Cause {
+            cause: "cancelled",
+            ..
+        })))
+    ));
 }
 
 #[test]

@@ -68,12 +68,20 @@ and never read the content again, so they work the same when the message was rea
 with `signed::ranged::Message` (open its document with `Document::from_metadata`).
 Digests of another message or provider are a call error. An algorithm that was not
 requested is a missing digest, not a mismatch.
+Use `DocumentBatch::check_digests` for repeated checks with the same
+content receipt. For an external file, `ContentDigests::detached` borrows
+its completed single-stream CMS digest memo.
 
 `basic::bind` binds the original result and effective key to
 the selected certificate, signed ESS identifiers and actual checked path.
 `counters::bind` checks each child over its direct parent's original signature
 octets. Unreadable or failed children prevent a complete counter-path receipt;
 their SID, profile, payload, signature and ESS causes remain available.
+Pass `None` to `Context::check` to check a selected certificate without a
+path. It uses the certificate's own key, without inherited parameters.
+Handle `Outcome::PathUnavailable` when the independent checks pass.
+An explicit ESS path restriction then reports `PathRestriction::PathUnavailable`.
+Only a path-backed check can yield `Outcome::Bound`.
 
 `credential::check` sends original protected non-claimed credentials to their
 actual format owner. `Complete` exists only after every value authenticated

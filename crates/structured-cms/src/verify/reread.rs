@@ -40,7 +40,7 @@ impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
     pub fn reread<'s, S>(&'s self, source: &'s mut S) -> Option<Reread<'s, 'a, P, S>> {
         Some(Reread {
             source,
-            held: self.memo.first()?,
+            held: self.memo().first()?,
             digests: self,
         })
     }

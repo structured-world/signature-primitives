@@ -13,7 +13,9 @@ use structured_pkix::path::EffectiveKey;
 
 mod document;
 mod reread;
-pub use document::{ContentDigests, ContentMode, DocumentBatch, DocumentChecks, Receipts};
+pub use document::{
+    ContentDigests, ContentMode, DocumentBatch, DocumentChecks, Receipts, ReuseError,
+};
 pub use reread::{BoundContent, NoContent, Reread, RereadError};
 
 /// Failure to execute, distinct from per-signer arithmetic/content answers.
@@ -99,14 +101,12 @@ impl<'a> Checked<'a> {
 
 enum Challenge<'a, P: SignatureProvider<'a>> {
     RawPayload(usize),
-    RawAttributes {
-        digest: usize,
-        state: P::RawState,
-    },
-    Prehashed {
-        digest: usize,
-        identity: P::SignatureIdentity,
-    },
+    Digest(usize, Verification<'a, P>),
+}
+
+enum Verification<'a, P: SignatureProvider<'a>> {
+    RawAttributes(P::RawState),
+    Prehashed(P::SignatureIdentity),
 }
 
 struct Pending<'a, P: SignatureProvider<'a>> {
@@ -123,7 +123,6 @@ struct Pending<'a, P: SignatureProvider<'a>> {
 /// in the caller; only Ready requests can enter this driver. Selection, SID
 /// binding, ESS/path restrictions and multi-signer policy remain separate.
 pub struct Batch<'a, P: SignatureProvider<'a>> {
-    provider: &'a P,
     payload: PayloadBatch<'a, P>,
     pending: OwnedVec<Pending<'a, P>>,
     field: &'static str,
@@ -211,12 +210,12 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
                     let state = provider
                         .start_raw(&identity, parts.key, parts.signer.signature(), execution)
                         .map_err(CheckError::Callback)?;
-                    Challenge::RawAttributes { digest, state }
+                    Challenge::Digest(digest, Verification::RawAttributes(state))
                 }
                 SignatureMode::Prehashed(identity) => {
                     let digest = identities.len();
                     identities.try_push(parts.digest).map_err(refusal)?;
-                    Challenge::Prehashed { digest, identity }
+                    Challenge::Digest(digest, Verification::Prehashed(identity))
                 }
             };
             pending
@@ -240,7 +239,6 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
         let payload =
             PayloadBatch::prepare(digests, raw.into_owned(), execution).map_err(payload_error)?;
         Ok(Self {
-            provider,
             payload,
             pending: pending.into_owned(),
             field,
@@ -283,7 +281,6 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
         }
         .map_err(pass_error)?;
         let checks = finish(
-            self.provider,
             self.pending,
             &completed,
             results,
@@ -323,7 +320,6 @@ impl<'a, P: SignatureProvider<'a>> Batch<'a, P> {
         }
         .map_err(pass_error)?;
         let checks = finish(
-            self.provider,
             self.pending,
             &completed,
             results,
@@ -347,7 +343,6 @@ fn pass_error<SE, E>(error: crate::payload::PassError<SE, E>) -> PassError<SE, E
 }
 
 fn finish<'a, P: SignatureProvider<'a>, SE, W: Work>(
-    provider: &'a P,
     pending: OwnedVec<Pending<'a, P>>,
     completed: &crate::payload::Completed<'a, P>,
     mut results: OwnedVec<Checked<'a>, W>,
@@ -362,7 +357,6 @@ fn finish<'a, P: SignatureProvider<'a>, SE, W: Work>(
     for request in pending {
         execution.charge_work(1).map_err(refusal)?;
         let (content, signature) = check(
-            provider,
             request.signer,
             request.key,
             &request.binding,
@@ -384,7 +378,6 @@ fn finish<'a, P: SignatureProvider<'a>, SE, W: Work>(
 }
 
 fn check<'a, P: SignatureProvider<'a>, W: Work>(
-    provider: &'a P,
     signer: &'a SignerInfo<'a>,
     key: EffectiveKey<'a>,
     binding: &ResolvedBinding<'a>,
@@ -392,18 +385,39 @@ fn check<'a, P: SignatureProvider<'a>, W: Work>(
     completed: &crate::payload::Completed<'a, P>,
     execution: &W,
 ) -> Result<(ContentAgreement, Option<SignatureAnswer>), CheckError<P::Error>> {
-    let digest = match &challenge {
+    let (digest, verification) = match challenge {
         Challenge::RawPayload(index) => {
-            debug_assert!(*index < completed.raw().len());
-            return Ok((ContentAgreement::Direct, Some(completed.raw()[*index])));
+            debug_assert!(index < completed.raw().len());
+            return Ok((ContentAgreement::Direct, Some(completed.raw()[index])));
         }
-        Challenge::RawAttributes { digest, .. } | Challenge::Prehashed { digest, .. } => *digest,
+        Challenge::Digest(digest, verification) => (digest, verification),
     };
     let payload = completed
         .digests()
         .for_request(digest, execution)
         .map_err(digest_error)?;
     let payload = payload.expect("prepared request ordinal has a completed output");
+    check_digest(
+        signer,
+        key,
+        binding,
+        verification,
+        completed.digests(),
+        payload,
+        execution,
+    )
+}
+
+fn check_digest<'a, P: SignatureProvider<'a>, W: Work>(
+    signer: &'a SignerInfo<'a>,
+    key: EffectiveKey<'a>,
+    binding: &ResolvedBinding<'a>,
+    verification: Verification<'a, P>,
+    memo: &DigestMemo<'a, P>,
+    payload: &crate::digest::DigestOutput<'a, P>,
+    execution: &W,
+) -> Result<(ContentAgreement, Option<SignatureAnswer>), CheckError<P::Error>> {
+    let provider = memo.provider();
     if let ResolvedBinding::Attributes {
         digest: expected,
         digest_span,
@@ -431,8 +445,8 @@ fn check<'a, P: SignatureProvider<'a>, W: Work>(
         let mut ranges = attributes
             .signed_bytes()
             .expect("prepared signed attrs have SET signature ranges");
-        let signature = match challenge {
-            Challenge::RawAttributes { mut state, .. } => {
+        let signature = match verification {
+            Verification::RawAttributes(mut state) => {
                 stream::run(
                     &mut ranges,
                     &mut RawSink {
@@ -448,18 +462,16 @@ fn check<'a, P: SignatureProvider<'a>, W: Work>(
                     .finish_raw(state, execution)
                     .map_err(CheckError::Callback)?
             }
-            Challenge::Prehashed { identity, .. } => {
-                let related = completed
-                    .digests()
-                    .digest_related(
-                        digest,
+            Verification::Prehashed(identity) => {
+                let related = memo
+                    .related(
+                        payload,
                         &mut ranges,
                         execution,
                         "signerInfo.signedAttrs",
                         attributes.element().span().start,
                     )
-                    .map_err(|error| related_error(error, attributes.element().span().start))?
-                    .expect("prepared request ordinal retains its identity");
+                    .map_err(|error| related_error(error, attributes.element().span().start))?;
                 provider
                     .verify_prehashed(
                         &identity,
@@ -470,13 +482,10 @@ fn check<'a, P: SignatureProvider<'a>, W: Work>(
                     )
                     .map_err(CheckError::Callback)?
             }
-            Challenge::RawPayload(_) => {
-                unreachable!("raw payload challenges returned before attrs processing")
-            }
         };
         return Ok((ContentAgreement::Matches, Some(signature)));
     }
-    let Challenge::Prehashed { identity, .. } = challenge else {
+    let Verification::Prehashed(identity) = verification else {
         unreachable!("only prehashed direct input reaches the digest branch");
     };
     let signature = provider

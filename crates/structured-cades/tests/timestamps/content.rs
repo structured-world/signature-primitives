@@ -425,6 +425,62 @@ fn one_pass_serves_the_signer_and_every_check_over_the_content() {
 }
 
 #[test]
+fn cached_detached_file_serves_cades_content_checks() {
+    // Hash each candidate before selecting the signer. Both the positive
+    // and negative file must agree with the one-pass CAdES path.
+    let fixture = Fixture::new();
+    let bytes = fixture.message(true, Shape::DER);
+    let oracle = Oracle::new();
+    let parser = Parser::ber(memory());
+    let operation = parser.read(&[], 0).unwrap();
+    let work = operation.execution();
+    let memos = [CONTENT, b"sbmple"].map(|file| {
+        let mut ids = work.vector();
+        ids.try_push(()).unwrap();
+        let batch = structured_cms::digest::DigestBatch::prepare(
+            &oracle,
+            ids.into_owned(),
+            &work,
+            "file",
+            0,
+        )
+        .unwrap();
+        finish(batch.run_async(&mut file::Suspending(file), &work)).unwrap()
+    });
+    let message = SignedData::read(&parser, &bytes, 0).unwrap();
+    let metadata = message.metadata();
+    let leaf = Certificate::read(&parser, &fixture.leaf, 50_000).unwrap();
+    for (memo, file) in memos.iter().zip([CONTENT, b"sbmple"]) {
+        let content = ContentDigests::detached(metadata, memo, &operation).unwrap();
+        let prepare::Preparation::Ready(plan) = prepare::resolve(
+            &oracle,
+            &metadata.signers()[0],
+            structured_pkix::path::EffectiveKey::standing(leaf.tbs().public_key()),
+            &operation,
+            Scope::Content(oid::DATA),
+        )
+        .unwrap() else {
+            panic!("real CMS plan")
+        };
+        let mut requests = work.vector();
+        requests.try_push(plan).unwrap();
+        let signers =
+            DocumentBatch::check_digests(&content, requests.into_owned(), &operation).unwrap();
+        let facts = checks(
+            &fixture,
+            metadata,
+            &oracle,
+            Some(&content),
+            (&parser, &operation),
+        );
+        assert_eq!(
+            (Signer::of(&signers), facts),
+            resident(&fixture, &bytes, Some(file))
+        );
+    }
+}
+
+#[test]
 fn absent_digests_are_not_a_mismatch_and_foreign_ones_are_refused() {
     let fixture = Fixture::new();
     let bytes = fixture.message(false, Shape::DER);

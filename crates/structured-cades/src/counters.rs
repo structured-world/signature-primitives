@@ -41,6 +41,8 @@ pub enum CheckError<E> {
 pub enum Outcome {
     /// Original counter's arithmetic, certificate and profile binding hold.
     Bound,
+    /// The independent checks passed, but no checked path was supplied.
+    PathUnavailable,
     /// Its readable signature/payload/certificate/profile fact did not hold.
     Differs,
     /// Its selected provider cannot process the original mechanism.
@@ -49,12 +51,12 @@ pub enum Outcome {
     Malformed(structured_cms::Error),
 }
 
-/// Actual counter result retaining the checked path and original parent link.
+/// Actual counter result retaining any checked path and the original parent link.
 /// Only [`Context::check`] constructs it over the parent's ORIGINAL octets.
 pub struct Binding<'model, 'document, 'path> {
     source: Original<'model, 'document>,
     parent: Node,
-    path: &'path CheckedPath<'document>,
+    path: Option<&'path CheckedPath<'document>>,
     outcome: Outcome,
     profile: structured_cms::cades::Profile<'document>,
     identifier: Option<CertificateAgreement>,
@@ -68,7 +70,7 @@ impl<'m, 'd, 'p> Binding<'m, 'd, 'p> {
     fn unproven(
         source: Original<'m, 'd>,
         parent: Span,
-        path: &'p CheckedPath<'d>,
+        path: Option<&'p CheckedPath<'d>>,
         profile: structured_cms::cades::Profile<'d>,
     ) -> Self {
         Self {
@@ -156,11 +158,14 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
     /// the root's content-type/signing-time/ESS baseline fields.
     /// RFC5652 §11.4 and EN319122-1 §5.2.7 define this input and placement.
     /// <https://www.rfc-editor.org/rfc/rfc5652#section-11.4>
+    ///
+    /// With `None`, use the certificate's own key without inherited
+    /// parameters. This can establish integrity, but never [`Outcome::Bound`].
     pub fn check<'a, 'p, P>(
         &'a self,
         provider: &'a P,
         certificate: &Certificate<'d>,
-        path: &'p CheckedPath<'d>,
+        path: impl Into<Option<&'p CheckedPath<'d>>>,
     ) -> Result<Binding<'m, 'd, 'p>, CheckError<P::Error>>
     where
         'd: 'a,
@@ -174,14 +179,18 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
             structured_cms::cades::profile(self.signer, Role::Countersignature, self.reader)
                 .map_err(processing)?;
         let conforms = profile_conforms(self.signer, &profile, self.reader)?;
+        let path = path.into();
         let mut result = Binding::unproven(self.selected, self.parent, path, profile);
-        let target = path.target();
-        let same_certificate = exact(
-            target.certificate().as_bytes(),
-            certificate.as_bytes(),
-            &work,
-        )
-        .map_err(resource)?;
+        let target = path.map(CheckedPath::target);
+        let same_certificate = match target {
+            Some(target) => exact(
+                target.certificate().as_bytes(),
+                certificate.as_bytes(),
+                &work,
+            )
+            .map_err(resource)?,
+            None => true,
+        };
         result.identifier = Some(
             directory::matches_certificate_in(self.signer.sid(), certificate, self.reader)
                 .map_err(CheckError::Identifier)?,
@@ -195,7 +204,12 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
         let plan = prepare::resolve(
             provider,
             self.signer,
-            target.key(),
+            match target {
+                Some(target) => target.key(),
+                None => {
+                    structured_pkix::path::EffectiveKey::standing(certificate.tbs().public_key())
+                }
+            },
             self.reader,
             Scope::CounterSignature,
         )
@@ -241,17 +255,17 @@ impl<'m, 'd> Context<'_, 'm, 'd> {
         } else {
             true
         };
-        let restriction = crate::basic::restrictions(signing, Some(path), provider, self.reader)
+        let restriction = crate::basic::restrictions(signing, path, provider, self.reader)
             .map_err(CheckError::Restriction)?;
         result.restrictions = Some(restriction);
-        if math
-            && ess
-            && matches!(
-                restriction,
-                PathRestriction::Unstated | PathRestriction::Matches
-            )
-        {
-            result.outcome = Outcome::Bound;
+        if math && ess {
+            result.outcome = match (path, restriction) {
+                (Some(_), PathRestriction::Unstated | PathRestriction::Matches) => Outcome::Bound,
+                (None, PathRestriction::Unstated | PathRestriction::PathUnavailable) => {
+                    Outcome::PathUnavailable
+                }
+                _ => Outcome::Differs,
+            };
         }
         Ok(result)
     }
@@ -329,7 +343,7 @@ impl<'m, 'd, 'p> CounterReceipts<'p, 'd> for Paths<'_, 'm, 'd, 'p> {
         Counter {
             signature: entry.source.node,
             property: entry.source.node,
-            path: entry.path,
+            path: entry.path.expect("only bound counters expose Paths"),
         }
     }
 }

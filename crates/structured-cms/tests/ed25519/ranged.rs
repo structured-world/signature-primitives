@@ -764,6 +764,7 @@ fn one_pass_over_a_ranged_document_gives_the_resident_facts_and_digests() {
         let metadata = message.metadata().unwrap();
         let parent = message.reader().unwrap();
         let (here, there) = (oracle(), oracle());
+        let again = message.metadata().unwrap();
 
         let batch = verify::DocumentBatch::prepare(
             &here,
@@ -791,6 +792,19 @@ fn one_pass_over_a_ranged_document_gives_the_resident_facts_and_digests() {
         assert_eq!(facts(&checks), facts(&expected));
         assert_eq!(here.digest_starts.get(), there.digest_starts.get());
 
+        // Rechecking raw signed attributes must neither read the ranged
+        // payload nor start another content hash, including on mismatch.
+        let reads = file.reads.get();
+        let repeated = verify::DocumentBatch::check_digests(
+            &digests,
+            first_signer(&there, &metadata, &parent).unwrap(),
+            &parent,
+        )
+        .unwrap();
+        assert_eq!(facts(&repeated), facts(&expected));
+        assert_eq!(file.reads.get(), reads);
+        assert_eq!(here.digest_starts.get(), there.digest_starts.get());
+
         let work = parent.execution();
         let found = digests
             .find(&metadata, &there, Algorithm::Sha512, &work)
@@ -806,7 +820,10 @@ fn one_pass_over_a_ranged_document_gives_the_resident_facts_and_digests() {
                 .is_none()
         );
         // Equal octets in another reading, or an equal provider, are foreign.
-        let again = message.metadata().unwrap();
+        assert!(matches!(verify::DocumentBatch::check_digests(
+            &digests, first_signer(&there, &again, &parent).unwrap(), &parent,
+        ), Err(verify::ReuseError::Check(verify::CheckError::Processing(error)))
+            if error.code() == structured_cms::ErrorCode::InvalidLocation));
         for (metadata, provider, code) in [
             (&again, &there, structured_cms::ErrorCode::InvalidLocation),
             (
@@ -927,6 +944,51 @@ fn detached_content_is_checked_from_either_kind_of_source() {
     let (checks, _) = prepare().run_detached(&mut [&content[1..]]).unwrap();
     assert_eq!(facts(&checks), [(false, None)]);
     assert!(finish(prepare().run_ranged(&message)).is_err());
+}
+
+#[test]
+fn direct_raw_signatures_require_content_even_with_a_digest() {
+    // Pure Ed25519 over id-data cannot use SHA-512 as a substitute message.
+    let key = SigningKey::from_bytes(&hex(KEY));
+    let (_, certificate) = timestamp_fixture(&key, true, false);
+    let algorithm = tlv(0x30, &tlv(6, SHA512));
+    let mut signer = vec![2, 1, 3, 0x80, 1, 7];
+    signer.extend(&algorithm);
+    signer.extend(tlv(0x30, &tlv(6, ED25519)));
+    signer.extend(tlv(4, &[0; 64]));
+    let mut fields = vec![2, 1, 3];
+    fields.extend(tlv(0x31, &algorithm));
+    fields.extend(tlv(0x30, &tlv(6, oid::DATA.as_bytes())));
+    fields.extend(tlv(0xa0, &certificate));
+    fields.extend(tlv(0x31, &tlv(0x30, &signer)));
+    let mut envelope = tlv(6, oid::SIGNED_DATA.as_bytes());
+    envelope.extend(tlv(0xa0, &tlv(0x30, &fields)));
+    let bytes = tlv(0x30, &envelope);
+    let parser = Parser::der(memory());
+    let data = SignedData::read(&parser, &bytes, 0).unwrap();
+    let parent = parser.read(&[], 0).unwrap();
+    let provider = oracle();
+    let (_, content) = verify::DocumentBatch::prepare(
+        &provider,
+        data.metadata(),
+        parent.execution().vector().into_owned(),
+        &[Algorithm::Sha512],
+        verify::ContentMode::Detached,
+        &parent,
+    )
+    .unwrap()
+    .run_detached(&mut [b"sample".as_slice()])
+    .unwrap();
+    assert_eq!(content.memo().len(), 1);
+    assert!(matches!(
+        verify::DocumentBatch::check_digests(
+            &content,
+            first_signer(&provider, data.metadata(), &parent).unwrap(),
+            &parent
+        ),
+        Err(verify::ReuseError::RawPayload { .. })
+    ));
+    assert_eq!(provider.raw_starts.get(), 0);
 }
 
 #[test]

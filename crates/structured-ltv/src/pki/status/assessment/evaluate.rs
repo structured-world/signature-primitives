@@ -43,6 +43,14 @@ pub struct OcspDigests<'d, K: ?Sized, D: ?Sized> {
     pub cert_id: &'d D,
 }
 
+impl<K: ?Sized, D: ?Sized> Copy for OcspDigests<'_, K, D> {}
+
+impl<K: ?Sized, D: ?Sized> Clone for OcspDigests<'_, K, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// Authenticate and assess every supplied artifact for this member. Multiple
 /// matching sources compete only after original issuer, scope and time binding.
 /// The caller chooses the trust anchor, authority candidates, verification
@@ -187,7 +195,7 @@ where
                 };
                 assess_response(
                     path, member, positions, response, &request, issuer, responders, query,
-                    context, verifier, &digests,
+                    context, verifier, digests,
                 )?
             }
         };
@@ -527,7 +535,7 @@ fn assess_response<'a, 'd, V, F, K, D, P, W, R, E>(
     query: &Query<'_>,
     context: &ValidationContext<'a, '_, P, W, R, E>,
     verifier: &V,
-    digests: &OcspDigests<'d, K, D>,
+    digests: OcspDigests<'d, K, D>,
 ) -> Result<Statement<'a>, F, D::Error, R::Error>
 where
     K: AsnDigest<'d, Error = D::Error> + ?Sized,

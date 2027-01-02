@@ -383,26 +383,18 @@ fn responder_and_certificate_hashes_have_independent_policies() {
     let context = context(&account, &oracle);
     let path = checked(&root, &leaf, &context);
     let utc = LeapTable::new(at(1).seconds() - 1, at(11).seconds(), &[]).unwrap();
-    let by_key = tlv(
-        0xa2,
-        &tlv(
-            4,
-            &Sha1::digest(key.verifying_key().to_sec1_point(false).as_bytes()),
-        ),
-    );
+    let point = key.verifying_key().to_sec1_point(false);
+    let by_key = tlv(0xa2, &tlv(4, &Sha1::digest(point.as_bytes())));
     let by_name = tlv(0xa1, &name("Root"));
     let strong = assertion(&key, &tlv(0x80, &[]), 7, Algorithm::Sha256);
     let legacy = assertion(&key, &tlv(0x82, &[]), 7, Algorithm::Sha1);
+    let forward = [&strong[..], &legacy].concat();
+    let reverse = [&legacy[..], &strong].concat();
     let encoded = [
         sign_response(&key, by_key, &strong, None),
         sign_response(&key, by_name.clone(), &legacy, None),
-        sign_response(
-            &key,
-            by_name.clone(),
-            &[&strong[..], &legacy].concat(),
-            None,
-        ),
-        sign_response(&key, by_name, &[&legacy[..], &strong].concat(), None),
+        sign_response(&key, by_name.clone(), &forward, None),
+        sign_response(&key, by_name, &reverse, None),
     ];
     let decoded = encoded.each_ref().map(|der| basic(&parser, der));
     let sources = decoded.each_ref().map(|response| Source::Ocsp {

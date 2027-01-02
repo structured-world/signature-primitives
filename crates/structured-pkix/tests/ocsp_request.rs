@@ -159,7 +159,7 @@ struct Provider {
     comparisons: Cell<usize>,
     fail: bool,
     unsupported: bool,
-    deny_sha1: bool,
+    denied_hash: Option<Hash>,
     no_width: bool,
 }
 impl<W: Work> Verify<W> for Provider {
@@ -261,7 +261,7 @@ impl Digest<'_> for Provider {
 }
 impl AsnDigest<'_> for Provider {
     fn identity(&self, algorithm: Hash) -> Option<Hash> {
-        if self.unsupported || (self.deny_sha1 && algorithm == Hash::Sha1) {
+        if self.unsupported || self.denied_hash == Some(algorithm) {
             None
         } else {
             Some(algorithm)
@@ -417,7 +417,7 @@ fn sent_sha256_id_selects_only_its_entries_in_mixed_responses() {
     let bytes = seq(&[tbs(&[seq(&[strong()])], None, &[])]);
     let request = OcspRequest::read(&parser, &bytes, 400).unwrap();
     let provider = Provider {
-        deny_sha1: true,
+        denied_hash: Some(Hash::Sha1),
         ..Provider::default()
     };
     for (ids, index) in [
@@ -443,7 +443,9 @@ fn sent_sha256_id_selects_only_its_entries_in_mixed_responses() {
         };
         let bound = request.bind_response(signed, &provider, &ample()).unwrap();
         match (index, bound.lookups()[0].lookup()) {
-            (Some(i), Lookup::Found(entry)) => assert!(std::ptr::eq(entry, &basic.responses()[i])),
+            (Some(i), Lookup::Found(entry)) => {
+                assert!(std::ptr::eq(entry, &raw const basic.responses()[i]));
+            }
             (None, Lookup::Ambiguous { .. }) => {}
             other => panic!("unexpected lookup {other:?}"),
         }

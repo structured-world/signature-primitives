@@ -10,6 +10,8 @@ use structured_jades::{
 
 #[path = "lifecycle/dss.rs"]
 mod dss;
+#[path = "lifecycle/provider.rs"]
+mod provider;
 mod support;
 
 use support::{Hashes, Objects, Unavailable, base64, memory};

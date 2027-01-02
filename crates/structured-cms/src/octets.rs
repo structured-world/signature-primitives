@@ -48,9 +48,11 @@ pub struct Octets<'a> {
 }
 
 impl<'a> Octets<'a> {
-    // The signing service supplied the logical signature octets directly.
-    // Their coordinates are relative to that response, without a CMS header.
-    pub(crate) fn external(parser: &'a Parser, bytes: &'a [u8], field: &'static str) -> Self {
+    /// Borrow logical octets supplied directly by an external signature format.
+    /// Spans are relative to this standalone input, without any ASN.1 header.
+    /// The parser supplies its resource account. No bytes are read or copied.
+    #[must_use]
+    pub fn external(parser: &'a Parser, bytes: &'a [u8], field: &'static str) -> Self {
         let span = Span {
             start: 0,
             length: bytes.len() as u64,

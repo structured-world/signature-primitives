@@ -248,7 +248,7 @@ fn the_default_suite_matrix_matches_table_4() {
                     hash,
                     Hash::Sha224 | Hash::Sha256 | Hash::Sha384 | Hash::Sha512
                 ),
-                Family::RsaPss | Family::Dsa => matches!(
+                Family::RsaPss | Family::Dsa | Family::Ecdsa => matches!(
                     hash,
                     Hash::Sha256
                         | Hash::Sha384
@@ -257,7 +257,6 @@ fn the_default_suite_matrix_matches_table_4() {
                         | Hash::Sha3_384
                         | Hash::Sha3_512
                 ),
-                Family::Ecdsa => matches!(hash, Hash::Sha256 | Hash::Sha3_256),
                 Family::Ed25519
                 | Family::Ed25519Ctx
                 | Family::Ed25519Ph
@@ -287,6 +286,52 @@ fn the_default_suite_matrix_matches_table_4() {
             );
         }
     }
+}
+
+/// TS 119 312 V2.1.1 Tables 3 and 4 include P-521 and all six hashes.
+/// Clause 7.3 recommends equal widths without requiring them for validation.
+#[test]
+fn ecdsa_suites_cover_table_3_sizes_and_table_4_hashes() {
+    let now = day_of(2026, 10, 23);
+    for bits in [521, 384, 512, 256] {
+        let mut material = rsa(Family::Ecdsa, bits);
+        for hash in [
+            Hash::Sha512,
+            Hash::Sha3_512,
+            Hash::Sha384,
+            Hash::Sha3_384,
+            Hash::Sha256,
+            Hash::Sha3_256,
+        ] {
+            material.hash = Some(hash);
+            assert_eq!(
+                ETSI_TS_119_312_V2_1_1.assess(material, now, None),
+                Ok(()),
+                "{bits}/{hash:?}"
+            );
+        }
+        material.hash = Some(Hash::Sha224);
+        assert!(!holds(material, now));
+    }
+    for bits in [224, 257, 383, 513, 520, 522] {
+        assert!(!holds(rsa(Family::Ecdsa, bits), now));
+    }
+}
+
+/// A caller can still enforce equal widths independently of the catalogue.
+#[test]
+fn explicit_ecdsa_width_constraints_remain_binding() {
+    let strict = Constraints {
+        suites: &[SuiteRule {
+            family: Family::Ecdsa,
+            key_bits: Some(Bits { min: 256, max: 256 }),
+            hashes: &[Hash::Sha256],
+        }],
+        ..ETSI_TS_119_312_V2_1_1
+    };
+    let now = day_of(2026, 10, 23);
+    assert!(strict.assess(rsa(Family::Ecdsa, 256), now, None).is_ok());
+    assert!(strict.assess(rsa(Family::Ecdsa, 384), now, None).is_err());
 }
 
 /// Adding current suites must not turn a known historical SHA-1 signature

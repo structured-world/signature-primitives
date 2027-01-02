@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.6](https://github.com/structured-world/signature-primitives/compare/structured-dstu4145-v0.37.5...structured-dstu4145-v0.37.6) - 2027-01-02
+
+### Fixed
+
+- *(ltv)* apply the historical ECDSA cutoff ([#514](https://github.com/structured-world/signature-primitives/pull/514))
+
 ## [0.37.5](https://github.com/structured-world/signature-primitives/compare/structured-dstu4145-v0.37.4...structured-dstu4145-v0.37.5) - 2027-01-02
 
 ### Fixed

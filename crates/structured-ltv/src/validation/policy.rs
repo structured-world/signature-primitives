@@ -312,7 +312,7 @@ const SCHEMES: [SchemeRule; 19] = [
 // function's end in Table D.1 enforced by HASHES. Its signature bindings are
 // RFC 3279 2.2.1/2.2.2/2.2.3 and RFC 4055 3.1. Other standalone hash rules
 // do not implicitly authorize a signature suite absent from this list.
-const SUITES: [SuiteRule<'static>; 8] = [
+const SUITES: [SuiteRule<'static>; 9] = [
     SuiteRule {
         family: Family::RsaPkcs1,
         key_bits: None,
@@ -360,6 +360,9 @@ const SUITES: [SuiteRule<'static>; 8] = [
     ecdsa_suite(384),
     ecdsa_suite(512),
     ecdsa_suite(521),
+    // Historical assessment only. SCHEMES enforces the exclusive cutoff
+    // in TS 119 312 V2.1.1 Table D.2 independently of the Table 4 hash.
+    ecdsa_suite(224),
 ];
 
 // Section 7.3 recommends equal widths. Table 4 lists the same six hashes
@@ -386,8 +389,9 @@ const fn ecdsa_suite(bits: u32) -> SuiteRule<'static> {
 /// (2026-06), as ETSI EN 319 102-1 V1.4.1 5.1.4.3 points to through
 /// TS 119 172-1 Table A.2 row p.
 /// Covers the mechanisms represented by this module. The evaluator never
-/// selects the catalogue implicitly. For ECDSA the caller checks the named
-/// curve against Table 3 because a key size alone cannot identify a curve.
+/// selects the catalogue implicitly. The caller checks the ECDSA curve
+/// identity separately. Table 3 lists current curves. The catalogue also
+/// applies the historical 224-bit cutoff from Table D.2.
 pub const ETSI_TS_119_312_V2_1_1: Constraints<'static> = Constraints {
     hashes: &HASHES,
     schemes: &SCHEMES,

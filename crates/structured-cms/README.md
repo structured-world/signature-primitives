@@ -83,6 +83,14 @@ are needed. Lookup searches in pass order by full identity. Request ordinals
 remain local to each `RangeDigest::memo()`. A receipt describes its recorded
 snapshot. Check the current handle before presenting it as the latest file.
 
+Payload receipts can outlive the original message and its reader. Reopen
+the same snapshot and pass the new message together with its own metadata.
+Binding checks the stored payload span without reading the payload again.
+Repeated identities are allowed. An empty slice has no provider to bind.
+Use `Error::is_missing_digest()` to distinguish that missing input from a
+foreign source or a missing field in the document. For a nonempty list,
+`find` returns `None` if an identity is absent.
+
 `DocumentBatch::check_digests` accepts fresh resolved signer requests and
 the retained receipt. It checks full identities under the same provider,
 without starting a payload hash or acquiring the file. It still verifies

@@ -375,8 +375,8 @@ impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
     /// the expected file stamp. No acquisition or provider callback occurs.
     ///
     /// # Errors
-    /// Refuses empty lists, carried content, foreign stamps, providers or
-    /// readers, and insufficient work or storage.
+    /// An empty list returns [`Error::is_missing_digest`]. Refuses carried
+    /// content, foreign stamps, providers or readers, and insufficient resources.
     pub fn detached_passes<D: Copy + Eq, G: Copy + Eq>(
         message: &'a Metadata<'a>,
         stamp: Stamp<D, G>,
@@ -390,8 +390,8 @@ impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
     /// The original stamp and carrying OCTET STRING span must both agree.
     ///
     /// # Errors
-    /// Refuses empty lists, whole files, detached or foreign inputs, mixed
-    /// providers, and insufficient work or storage.
+    /// An empty list returns [`Error::is_missing_digest`]. Refuses whole files,
+    /// detached or foreign inputs, mixed providers, and insufficient resources.
     pub fn ranged_passes<S: RangeSource>(
         message: &'a Metadata<'a>,
         signed: &ranged::Message<'_, S>,
@@ -423,10 +423,13 @@ impl<'a, P: SignatureProvider<'a>> ContentDigests<'a, P> {
         let at = message.content_span().start;
         let refused = |cause| Error::resource(cause, CONTENT, at);
         work.charge_work(1).map_err(refused)?;
-        let first = passes.first().ok_or_else(|| foreign(message))?.memo();
         if message.is_detached() != payload.is_none() {
             return Err(foreign(message));
         }
+        let first = passes
+            .first()
+            .ok_or_else(|| Error::missing_digest(at))?
+            .memo();
         let mut count = 0;
         let mut selected = first;
         for pass in passes {

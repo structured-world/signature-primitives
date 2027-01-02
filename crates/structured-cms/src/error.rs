@@ -14,7 +14,8 @@ pub enum ErrorCode {
     UnexpectedTag,
     /// The logical content length cannot be represented.
     LengthOverflow,
-    /// A required schema component was not present.
+    /// A required component was not present. [`Error::is_missing_digest`]
+    /// distinguishes an absent caller input from a missing encoded field.
     MissingField,
     /// A container includes an additional component beyond its schema.
     TrailingData,
@@ -74,6 +75,7 @@ pub enum ErrorCode {
 
 #[derive(Debug)]
 enum Detail {
+    MissingDigest(u64),
     Schema { code: ErrorCode, offset: u64 },
     Encoding(structured_asn1::Error),
     Pkix(structured_pkix::Error),
@@ -87,6 +89,20 @@ pub struct Error {
 }
 
 impl Error {
+    pub(crate) fn missing_digest(offset: u64) -> Self {
+        Self {
+            field: "contentDigests",
+            detail: Detail::MissingDigest(offset),
+        }
+    }
+
+    /// No digest pass was supplied for the selected content. This is
+    /// missing caller input, independent of the encoded document's validity.
+    #[must_use]
+    pub fn is_missing_digest(&self) -> bool {
+        matches!(self.detail, Detail::MissingDigest(_))
+    }
+
     pub(crate) fn schema(code: ErrorCode, field: &'static str, offset: u64) -> Self {
         Self {
             field,
@@ -116,6 +132,7 @@ impl Error {
     #[must_use]
     pub fn code(&self) -> ErrorCode {
         match &self.detail {
+            Detail::MissingDigest(_) => ErrorCode::MissingField,
             Detail::Schema { code, .. } => *code,
             Detail::Encoding(source) => ErrorCode::Encoding(source.code()),
             Detail::Pkix(source) => ErrorCode::Pkix(source.code()),
@@ -132,7 +149,7 @@ impl Error {
     #[must_use]
     pub fn offset(&self) -> u64 {
         match &self.detail {
-            Detail::Schema { offset, .. } => *offset,
+            Detail::Schema { offset, .. } | Detail::MissingDigest(offset) => *offset,
             Detail::Encoding(source) => source.offset(),
             Detail::Pkix(source) => source.offset(),
         }
@@ -153,16 +170,17 @@ impl Error {
         match &self.detail {
             Detail::Encoding(source) => source.is_resource(),
             Detail::Pkix(source) => source.is_resource(),
-            Detail::Schema { .. } => false,
+            Detail::Schema { .. } | Detail::MissingDigest(_) => false,
         }
     }
 
     /// An inspection recovery must abort instead of retaining a document fault.
-    /// Resource refusals and a foreign producing reader are operation failures;
-    /// neither can establish a malformed value, mismatch or successful absence.
+    /// Resource refusals, missing digest input and foreign readers are
+    /// operation failures and cannot establish a malformed document.
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         self.is_resource()
+            || self.is_missing_digest()
             || self.code() == ErrorCode::Pkix(structured_pkix::ErrorCode::ForeignReader)
             || self.code() == ErrorCode::InvalidLocation
             || self.code() == ErrorCode::UnsupportedEncoding
@@ -186,7 +204,7 @@ impl core::error::Error for Error {
         match &self.detail {
             Detail::Encoding(source) => Some(source),
             Detail::Pkix(source) => Some(source),
-            Detail::Schema { .. } => None,
+            Detail::Schema { .. } | Detail::MissingDigest(_) => None,
         }
     }
 }

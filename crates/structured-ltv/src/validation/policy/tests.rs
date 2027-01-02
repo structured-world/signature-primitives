@@ -318,6 +318,29 @@ fn ecdsa_suites_cover_table_3_sizes_and_table_4_hashes() {
     }
 }
 
+/// Table D.2 dates the key, while Table 4 limits the allowed hashes.
+#[test]
+fn historical_ecdsa_suites_keep_the_earliest_cutoff() {
+    let catalogue = ETSI_TS_119_312_V2_1_1;
+    let mut material = rsa(Family::Ecdsa, 224);
+    for hash in [
+        Hash::Sha256,
+        Hash::Sha384,
+        Hash::Sha512,
+        Hash::Sha3_256,
+        Hash::Sha3_384,
+        Hash::Sha3_512,
+    ] {
+        material.hash = Some(hash);
+        assert_eq!(catalogue.sunset(material), Ok(Some(day_of(2021, 10, 1))));
+    }
+    material.hash = Some(Hash::Sha1);
+    assert_eq!(catalogue.sunset(material), Ok(Some(day_of(2012, 8, 1))));
+    material.hash = Some(Hash::Sha224);
+    assert!(!holds(material, day_of(2021, 9, 30)));
+    assert!(!holds(rsa(Family::Ecdsa, 225), day_of(2021, 9, 30)));
+}
+
 /// A caller can still enforce equal widths independently of the catalogue.
 #[test]
 fn explicit_ecdsa_width_constraints_remain_binding() {

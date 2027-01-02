@@ -43,7 +43,10 @@ under the query that performs it; retained facts are never prepaid work.
   `ETSI_TS_119_312_V2_1_1` catalogue is optional data, never an implicit policy.
   For ECDSA, [TS 119 312 §7.3 Table 4](https://www.etsi.org/deliver/etsi_ts/119300_119399/119312/02.01.01_60/ts_119312v020101p.pdf#page=19)
   lists SHA-2 and SHA-3 at 256, 384 and 512 bits. The catalogue accepts each
-  for the curve sizes in Table 3, including P-521. Callers verify the named
+  for the curve sizes in Table 3, including P-521. For historical assessment
+  it also accepts these hashes with 224-bit ECDSA strictly before 2021-10-01
+  ([Table D.2](https://www.etsi.org/deliver/etsi_ts/119300_119399/119312/02.01.01_60/ts_119312v020101p.pdf#page=36)).
+  Callers verify the named
   curve separately and can enforce the equal-width recommendation through
   their own `SuiteRule::key_bits` restrictions.
   SHA3-224, the contextual and prehashed EdDSA variants, pure ML-DSA and

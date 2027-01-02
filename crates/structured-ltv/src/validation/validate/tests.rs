@@ -1173,6 +1173,37 @@ fn signer_validity_precedes_revocation_issuer_validity() {
     assert_eq!(outcome.path, Some(0));
 }
 
+/// A P-224 signature needs proof before the exclusive Table D.2 cutoff.
+#[test]
+fn historical_ecdsa_validation_uses_the_proven_time() {
+    let materials = [Material {
+        hash: Some(Hash::Sha256),
+        scheme: Some(Scheme {
+            family: Family::Ecdsa,
+            bits: 224,
+            exponent_bits: None,
+            subgroup_bits: None,
+        }),
+    }];
+    let mut input = Facts {
+        materials: &materials,
+        signer: Some(Signer {
+            not_before: day(2020, 1, 1),
+            not_after: day(2022, 1, 1),
+        }),
+        ..facts()
+    };
+    input.time.before = Some(day(2021, 9, 30));
+    assert_eq!(run(&input).indication, Indication::TotalPassed);
+    input.time.before = Some(day(2021, 10, 1));
+    let outcome = run(&input);
+    assert_eq!(
+        outcome.sub,
+        Some(SubIndication::CryptoConstraintsFailureNoPoe)
+    );
+    assert_eq!(outcome.unmet.unwrap().until, input.time.before);
+}
+
 /// TS 119 312 §7.3 Table 4 admits unequal widths. An unlisted ECDSA
 /// hash must still produce a constraint failure in the validation report.
 #[test]

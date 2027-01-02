@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.4](https://github.com/structured-world/signature-primitives/compare/v0.37.3...v0.37.4) - 2027-01-02
+
+### Fixed
+
+- *(ltv)* align ECDSA suites with ETSI table 4 ([#508](https://github.com/structured-world/signature-primitives/pull/508))
+
 ## [0.37.3](https://github.com/structured-world/signature-primitives/compare/v0.37.2...v0.37.3) - 2027-01-02
 
 ### Added

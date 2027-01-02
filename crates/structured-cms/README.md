@@ -65,6 +65,24 @@ Separate memos have no common source identity, and `run_requests` can hash
 different inputs. For carried content, retain the original `ContentDigests`
 from `run_carried` or `run_ranged`, even when the initial signer list is empty.
 
+When another signer arrives later or a work ceiling requires splitting hashes,
+keep a list of `RangeDigest` receipts from the start. Give each immutable file
+a unique document identity and change its generation whenever the bytes change.
+
+* For external files, call `DigestBatch::run_file` with the original stamp
+  and a bounded page size. Supply the read and hash budgets separately or
+  share one execution. Bind the list with `ContentDigests::detached_passes`
+  using the stamp of the selected file.
+* For carried content, call `DigestBatch::run_payload` on each fresh
+  `Message::payload()` and bind with `ContentDigests::ranged_passes`.
+  This hashes logical content octets, excluding BER framing.
+
+Binding checks the complete stamp, input kind, payload span and provider.
+It borrows outputs and stores one reference per nonempty pass when several
+are needed. Lookup searches in pass order by full identity. Request ordinals
+remain local to each `RangeDigest::memo()`. A receipt describes its recorded
+snapshot. Check the current handle before presenting it as the latest file.
+
 `DocumentBatch::check_digests` accepts fresh resolved signer requests and
 the retained receipt. It checks full identities under the same provider,
 without starting a payload hash or acquiring the file. It still verifies

@@ -7,6 +7,9 @@ use core::cmp::Ordering;
 use structured_asn1::digest::{Digest, Resolution};
 use structured_asn1::memory::{OwnedVec, SortError, Work};
 
+mod passes;
+pub use passes::{RangeDigest, RangeResult};
+
 /// A complete pass preserves source, common-processing and provider causes.
 pub type PassError<SE, PE> = StreamError<SE, DigestError<PE>>;
 /// A finalized output with the selected provider's full identity and storage type.

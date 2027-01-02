@@ -4,11 +4,52 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::*;
+use core::error::Error as _;
 use structured_asn1::memory::{Memory, MemoryAccount};
 use structured_pkix::algorithm::signature::{Algorithm as Signature, with_algorithm};
 
 fn account(memory: usize, work: usize) -> Memory {
     Memory::new(Arc::new(MemoryAccount::new(memory, work)))
+}
+
+#[test]
+fn jws_sources_preserve_resource_and_callback_errors() {
+    // Error reporters can downcast the refusal without parsing diagnostic text.
+    type Failure = JwsProviderError<core::fmt::Error>;
+    let refused = Failure::Resource(MemoryError::WorkExceeded);
+    assert_eq!(
+        refused.source().unwrap().downcast_ref::<MemoryError>(),
+        Some(&MemoryError::WorkExceeded)
+    );
+    let callback = Failure::Processing(DigestError::Callback(core::fmt::Error));
+    assert!(callback.source().unwrap().is::<core::fmt::Error>());
+    assert!(
+        Failure::Processing(DigestError::Unstreamable)
+            .source()
+            .is_none()
+    );
+    assert!(
+        Failure::Processing(DigestError::OutputWidth {
+            expected: 32,
+            actual: 31,
+        })
+        .source()
+        .is_none()
+    );
+}
+
+#[test]
+fn jws_sources_preserve_the_cms_error_location() {
+    // Wrapping a processing failure must preserve its original input offset.
+    let parser = Parser::der(ample());
+    let cause = structured_cms::SignedData::read(&parser, &[], 42).unwrap_err();
+    let failure = JwsProviderError::<core::fmt::Error>::Processing(DigestError::Processing(cause));
+    let source = failure
+        .source()
+        .unwrap()
+        .downcast_ref::<structured_cms::Error>()
+        .unwrap();
+    assert_eq!(source.offset(), 42);
 }
 
 fn key_fit(name: &str, key_id: &[u8]) -> Checked<(), ()> {

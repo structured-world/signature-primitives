@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.1](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.38.0...structured-jades-v0.38.1) - 2027-01-02
+
+### Added
+
+- *(cms)* reuse source-bound digest passes ([#521](https://github.com/structured-world/signature-primitives/pull/521))
+
 ## [0.38.0](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.37.6...structured-jades-v0.38.0) - 2027-01-02
 
 ### Added

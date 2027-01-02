@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.2](https://github.com/structured-world/signature-primitives/compare/structured-pkix-v0.37.1...structured-pkix-v0.37.2) - 2027-01-02
+
+### Added
+
+- *(ocsp)* separate responder and certificate digest policies ([#502](https://github.com/structured-world/signature-primitives/pull/502))
+
 ## [0.37.1](https://github.com/structured-world/signature-primitives/compare/structured-pkix-v0.37.0...structured-pkix-v0.37.1) - 2027-01-01
 
 ### Added

@@ -18,6 +18,21 @@ RFC 7797. Detached inputs can be a single payload or use the signed
 The resolver supplies complete, stable byte slices. The signing input streams
 through bounded Base64url scratch; the library performs no network I/O.
 
+### Using a CMS provider
+
+Pass `JwsProvider::new(provider)` to the verification path and use
+`provider()` to access the same CMS provider. It selects raw streaming or
+one finalized digest and retains control of algorithm policy and key strength.
+The adapter never retries with another provider.
+
+The adapter supports RS, PS and ES with 256, 384 and 512 suffixes
+([RFC 7518 §§3.3–3.5](https://www.rfc-editor.org/rfc/rfc7518#section-3.3)),
+including restricted PSS keys, and Ed25519 with either the fully specified
+or legacy `EdDSA` name. Ed448 under `EdDSA` is unsupported. Under Ed25519 it is
+a key mismatch ([RFC 9864 §2.2](https://www.rfc-editor.org/rfc/rfc9864#section-2.2)).
+RSA and Edwards signatures are borrowed. ECDSA conversion uses fixed stack
+storage. A wrong ECDSA signature width yields an invalid signature.
+
 ## Timestamps and long-term evidence
 
 `Signature::validate` reports B-B, B-T, B-LT and B-LTA with the original

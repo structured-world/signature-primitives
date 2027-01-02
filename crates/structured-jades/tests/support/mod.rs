@@ -47,6 +47,7 @@ impl Resolver for Unavailable {
 
 #[derive(Default)]
 pub struct Hashes {
+    pub raw: bool,
     pub rsa_signer: Option<PathBuf>,
 }
 

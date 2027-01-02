@@ -13,12 +13,14 @@ mod json;
 mod jws;
 mod octets;
 mod produce;
+mod provider;
 mod verify;
 
 pub use detached::{Detached, HttpMessage, HttpStartLine, Resolver};
 pub use input::{Input, InputError};
 pub use jws::{Document, Form, Payload, Signature};
 pub use produce::{Content, Create, Signer, create};
+pub use provider::{JwsProvider, JwsProviderError};
 pub use verify::{Crypto, DigestRegistry, Failure, Verification};
 
 /// A located format or resource refusal.

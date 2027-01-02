@@ -66,6 +66,13 @@ under the query that performs it; retained facts are never prepaid work.
   validates compatible base/delta pairs, and joins the resulting statements
   across revocation reasons and the caller's signature interval. An assessment
   retains source indices, negative findings and the status's deciding basis.
+  Use `pki::status::assess_with_ocsp_digests` with
+  `OcspDigests { responder_key, cert_id }` to permit SHA-1 for
+  [ResponderID.byKey](https://www.rfc-editor.org/rfc/rfc6960.html#section-4.2.1)
+  independently of issuer hashes and signature verification. Both providers
+  use the same error type. A callback failure terminates the assessment.
+  Without a sent request, two matching assertions remain ambiguous and an
+  unsupported candidate hash remains visible.
   An unusable CRL with a noncritical issuing distribution point does not
   discard other sources. `Assessment::expiry_evidence` reports whether the
   deciding post-expiry assertions cover every revocation reason.

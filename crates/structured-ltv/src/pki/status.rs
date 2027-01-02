@@ -3,7 +3,8 @@
 mod assessment;
 pub use assessment::{
     Assessment, Authentication, Error, ExpiryEvidence, Finding, Freshness, Interval, LookupFailure,
-    Query, Responder, Revoked, Source, Sources, Statement, Status, Unusable, When, assess,
+    OcspDigests, Query, Responder, Revoked, Source, Sources, Statement, Status, Unusable, When,
+    assess, assess_with_ocsp_digests,
 };
 
 use super::{CheckedPath, exact};

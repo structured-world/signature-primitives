@@ -4,6 +4,7 @@ mod support;
 
 use core::{cell::Cell, cmp::Ordering};
 use p256::ecdsa::SigningKey;
+use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 use structured_asn1::{
     Oid, Parser,
@@ -145,20 +146,36 @@ fn signed_response_with_extension(
     serial: u8,
     extension: Option<Vec<u8>>,
 ) -> Vec<u8> {
+    let single = assertion(key, status, serial, Algorithm::Sha256);
+    sign_response(signer, tlv(0xa1, &name(signer_name)), &single, extension)
+}
+
+fn assertion(key: &SigningKey, status: &[u8], serial: u8, algorithm: Algorithm) -> Vec<u8> {
+    let point = key.verifying_key().to_sec1_point(false);
+    let (oid, issuer, public) = match algorithm {
+        Algorithm::Sha256 => (
+            SHA256,
+            Sha256::digest(name("Root")).to_vec(),
+            Sha256::digest(point.as_bytes()).to_vec(),
+        ),
+        Algorithm::Sha1 => (
+            oid::SHA1.as_bytes(),
+            Sha1::digest(name("Root")).to_vec(),
+            Sha1::digest(point.as_bytes()).to_vec(),
+        ),
+        _ => unreachable!(),
+    };
     let certificate_id = tlv(
         0x30,
         &[
-            tlv(0x30, &tlv(6, SHA256)),
-            tlv(4, &Sha256::digest(name("Root"))),
-            tlv(
-                4,
-                &Sha256::digest(key.verifying_key().to_sec1_point(false).as_bytes()),
-            ),
+            tlv(0x30, &tlv(6, oid)),
+            tlv(4, &issuer),
+            tlv(4, &public),
             tlv(2, &[serial]),
         ]
         .concat(),
     );
-    let single = tlv(
+    tlv(
         0x30,
         &[
             certificate_id,
@@ -167,13 +184,16 @@ fn signed_response_with_extension(
             tlv(0xa0, &tlv(0x18, b"20250109000000Z")),
         ]
         .concat(),
-    );
-    let mut body = [
-        tlv(0xa1, &name(signer_name)),
-        tlv(0x18, b"20250104010000Z"),
-        tlv(0x30, &single),
-    ]
-    .concat();
+    )
+}
+
+fn sign_response(
+    signer: &SigningKey,
+    responder: Vec<u8>,
+    entries: &[u8],
+    extension: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut body = [responder, tlv(0x18, b"20250104010000Z"), tlv(0x30, entries)].concat();
     if let Some(extension) = extension {
         body.extend(tlv(0xa1, &tlv(0x30, &extension)));
     }
@@ -269,6 +289,192 @@ fn assess_legacy_nonce(nonce: Option<ocsp::RequestNonce<'_>>) {
         assert!(matches!(
             result.statements()[0].finding,
             Finding::NotRevoked(_)
+        ));
+    }
+}
+
+enum Policy {
+    Both,
+    RejectStart,
+}
+enum State {
+    Legacy(Sha1),
+    Strong(Sha256),
+}
+impl Digest<'_> for Policy {
+    type Identity = Algorithm;
+    type State = State;
+    type Output = Vec<u8>;
+    type Error = MemoryError;
+
+    fn width(&self, id: &Algorithm) -> Option<usize> {
+        Some(id.width())
+    }
+    fn compare<W: Work>(
+        &self,
+        a: &Algorithm,
+        b: &Algorithm,
+        work: &W,
+    ) -> Result<Ordering, MemoryError> {
+        work.charge_work(1)?;
+        Ok(a.cmp(b))
+    }
+    fn start<W: Work>(&self, id: &Algorithm, work: &W) -> Result<Resolution<State>, MemoryError> {
+        work.charge_work(1)?;
+        if matches!(self, Self::RejectStart) {
+            return Err(MemoryError::WorkExceeded);
+        }
+        Ok(Resolution::Supported(match id {
+            Algorithm::Sha1 => State::Legacy(Sha1::new()),
+            Algorithm::Sha256 => State::Strong(Sha256::new()),
+            _ => unreachable!(),
+        }))
+    }
+    fn update<W: Work>(
+        &self,
+        state: &mut State,
+        bytes: &[u8],
+        work: &W,
+    ) -> Result<(), MemoryError> {
+        work.charge_work(bytes.len() as u64)?;
+        match state {
+            State::Legacy(h) => h.update(bytes),
+            State::Strong(h) => h.update(bytes),
+        }
+        Ok(())
+    }
+    fn finish<W: Work>(&self, state: State, work: &W) -> Result<Vec<u8>, MemoryError> {
+        work.charge_work(1)?;
+        Ok(match state {
+            State::Legacy(h) => h.finalize().to_vec(),
+            State::Strong(h) => h.finalize().to_vec(),
+        })
+    }
+    fn matches<W: Work>(
+        &self,
+        _: &Algorithm,
+        output: &Vec<u8>,
+        expected: &[u8],
+        work: &W,
+    ) -> Result<bool, MemoryError> {
+        work.charge_work(output.len() as u64)?;
+        Ok(output == expected)
+    }
+}
+impl AsnDigest<'_> for Policy {
+    fn identity(&self, id: Algorithm) -> Option<Algorithm> {
+        matches!(id, Algorithm::Sha1 | Algorithm::Sha256).then_some(id)
+    }
+}
+
+#[test]
+fn responder_and_certificate_hashes_have_independent_policies() {
+    // A byKey SHA-1 grant must not authorize SHA-1 CertIDs. A byName
+    // responder bypasses key hashing and a provider refusal stays terminal.
+    let (key, leaf_key) = keys();
+    let (root_der, leaf_der) = certificates(&key, &leaf_key);
+    let account = memory(1 << 20);
+    let parser = Parser::der(account.clone());
+    let root = Certificate::read(&parser, &root_der, 1).unwrap();
+    let leaf = Certificate::read(&parser, &leaf_der, 500).unwrap();
+    let oracle = Oracle {
+        calls: Cell::new(0),
+    };
+    let context = context(&account, &oracle);
+    let path = checked(&root, &leaf, &context);
+    let utc = LeapTable::new(at(1).seconds() - 1, at(11).seconds(), &[]).unwrap();
+    let by_key = tlv(
+        0xa2,
+        &tlv(
+            4,
+            &Sha1::digest(key.verifying_key().to_sec1_point(false).as_bytes()),
+        ),
+    );
+    let by_name = tlv(0xa1, &name("Root"));
+    let strong = assertion(&key, &tlv(0x80, &[]), 7, Algorithm::Sha256);
+    let legacy = assertion(&key, &tlv(0x82, &[]), 7, Algorithm::Sha1);
+    let encoded = [
+        sign_response(&key, by_key, &strong, None),
+        sign_response(&key, by_name.clone(), &legacy, None),
+        sign_response(
+            &key,
+            by_name.clone(),
+            &[&strong[..], &legacy].concat(),
+            None,
+        ),
+        sign_response(&key, by_name, &[&legacy[..], &strong].concat(), None),
+    ];
+    let decoded = encoded.each_ref().map(|der| basic(&parser, der));
+    let sources = decoded.each_ref().map(|response| Source::Ocsp {
+        response,
+        nonce: None,
+        intended_signer: None,
+        responders: &[],
+    });
+    let result = status::assess_with_ocsp_digests(
+        &path,
+        0,
+        &sources,
+        &query(&utc),
+        &context,
+        &oracle,
+        status::OcspDigests {
+            responder_key: &Policy::Both,
+            cert_id: &Hash,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        result.statements()[0].finding,
+        Finding::NotRevoked(_)
+    ));
+    for statement in &result.statements()[1..] {
+        assert!(matches!(
+            statement.finding,
+            Finding::Unusable(Unusable::Lookup(status::LookupFailure::UnsupportedHash))
+        ));
+    }
+    let shared =
+        status::assess(&path, 0, &sources, &query(&utc), &context, &oracle, &Hash).unwrap();
+    assert!(matches!(
+        shared.statements()[0].finding,
+        Finding::Unusable(Unusable::UnsupportedResponderDigest)
+    ));
+    // Without a sent CertID both conflicting entries remain ambiguous.
+    let mixed = status::assess_with_ocsp_digests(
+        &path,
+        0,
+        &sources[2..],
+        &query(&utc),
+        &context,
+        &oracle,
+        status::OcspDigests {
+            responder_key: &Policy::RejectStart,
+            cert_id: &Policy::Both,
+        },
+    )
+    .unwrap();
+    for statement in mixed.statements() {
+        assert!(matches!(
+            statement.finding,
+            Finding::Unusable(Unusable::Lookup(status::LookupFailure::Ambiguous))
+        ));
+    }
+    for source in &sources[..2] {
+        assert!(matches!(
+            status::assess_with_ocsp_digests(
+                &path,
+                0,
+                core::slice::from_ref(source),
+                &query(&utc),
+                &context,
+                &oracle,
+                status::OcspDigests {
+                    responder_key: &Policy::RejectStart,
+                    cert_id: &Policy::RejectStart
+                }
+            ),
+            Err(status::Error::Digest(MemoryError::WorkExceeded))
         ));
     }
 }

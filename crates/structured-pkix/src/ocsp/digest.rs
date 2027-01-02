@@ -111,11 +111,10 @@ impl CertId<'_> {
     // Both certificate hashing and wire-request comparison use exactly the
     // same algorithm/parameter/width gate. RFC6960 §4.1.1 identifies the hash;
     // its standard output width does not depend on optional provider metadata.
-    pub(super) fn digest_identity<'d, D: AsnDigest<'d> + ?Sized, E: Work>(
+    pub(super) fn hash_algorithm<E: Work>(
         &self,
-        provider: &'d D,
         execution: &E,
-    ) -> crate::Result<CertDigest<D::Identity>> {
+    ) -> crate::Result<CertDigest<Algorithm>> {
         let source = self.algorithm.query_in(execution);
         source
             .charge_work(1)
@@ -132,16 +131,23 @@ impl CertId<'_> {
         {
             return Ok(CertDigest::Rejected(CertMatch::MalformedHashWidth));
         }
+        Ok(CertDigest::Ready(algorithm))
+    }
+
+    pub(super) fn digest_identity<'d, D: AsnDigest<'d> + ?Sized>(
+        provider: &'d D,
+        algorithm: Algorithm,
+    ) -> CertDigest<D::Identity> {
         let Resolution::Supported(identity) = digest::supported(provider, algorithm) else {
-            return Ok(CertDigest::Rejected(CertMatch::UnsupportedHash));
+            return CertDigest::Rejected(CertMatch::UnsupportedHash);
         };
         if provider
             .width(&identity)
             .is_some_and(|width| width != algorithm.width())
         {
-            return Ok(CertDigest::Rejected(CertMatch::MalformedHashWidth));
+            return CertDigest::Rejected(CertMatch::MalformedHashWidth);
         }
-        Ok(CertDigest::Ready(identity))
+        CertDigest::Ready(identity)
     }
 
     /// Match the actual target and candidate issuer without re-encoding names.
@@ -187,7 +193,11 @@ impl CertId<'_> {
         )? {
             return Ok(CertMatch::Differs);
         }
-        let identity = match self.digest_identity(digest, execution)? {
+        let algorithm = match self.hash_algorithm(execution)? {
+            CertDigest::Ready(algorithm) => algorithm,
+            CertDigest::Rejected(reason) => return Ok(reason),
+        };
+        let identity = match Self::digest_identity(digest, algorithm) {
             CertDigest::Ready(identity) => identity,
             CertDigest::Rejected(reason) => return Ok(reason),
         };

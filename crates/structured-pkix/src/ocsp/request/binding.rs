@@ -57,11 +57,24 @@ impl CertId<'_> {
         )? {
             return Ok(CertMatch::Differs);
         }
-        let left = match self.digest_identity(digest, execution)? {
+        // RFC 9919 §3.2.1 permits SHA-1 and SHA-256 entries for one serial.
+        // A different well-formed hash cannot identify this sent CertID.
+        let left_hash = match self.hash_algorithm(execution)? {
+            CertDigest::Ready(hash) => hash,
+            CertDigest::Rejected(reason) => return Ok(reason),
+        };
+        let right_hash = match other.hash_algorithm(execution)? {
+            CertDigest::Ready(hash) => hash,
+            CertDigest::Rejected(reason) => return Ok(reason),
+        };
+        if left_hash != right_hash {
+            return Ok(CertMatch::Differs);
+        }
+        let left = match Self::digest_identity(digest, left_hash) {
             CertDigest::Ready(id) => id,
             CertDigest::Rejected(reason) => return Ok(reason),
         };
-        let right = match other.digest_identity(digest, execution)? {
+        let right = match Self::digest_identity(digest, right_hash) {
             CertDigest::Ready(id) => id,
             CertDigest::Rejected(reason) => return Ok(reason),
         };

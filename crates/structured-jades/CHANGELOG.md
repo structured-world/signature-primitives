@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.5](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.37.4...structured-jades-v0.37.5) - 2027-01-02
+
+### Fixed
+
+- *(jades)* expose JWS provider error sources ([#511](https://github.com/structured-world/signature-primitives/pull/511))
+
 ## [0.37.4](https://github.com/structured-world/signature-primitives/compare/structured-jades-v0.37.3...structured-jades-v0.37.4) - 2027-01-02
 
 ### Fixed

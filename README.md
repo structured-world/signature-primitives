@@ -216,11 +216,7 @@ Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 [Apache-2.0](LICENSE).
 
-## Support the Project
+## Funding
 
-If these libraries are useful in your stack, please support continued
-implementation, interoperability testing and maintenance.
-
-![USDT TRC-20 donation QR code](assets/usdt-qr.svg)
-
-USDT (TRC-20, TRON): `TFDsezHa1cBkoeZT5q2T49Wp66K8t2DmdA`
+[Donate to Structured World](https://sw.foundation/donate?repo=structured-world%2Fsignature-primitives)
+to support open source development.

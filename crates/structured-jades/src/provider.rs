@@ -114,9 +114,13 @@ impl<E: core::fmt::Display + core::fmt::Debug> core::fmt::Display for JwsProvide
 impl<E: core::error::Error + 'static> core::error::Error for JwsProviderError<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Provider(error) => Some(error),
+            Self::Provider(error) | Self::Processing(DigestError::Callback(error)) => Some(error),
+            Self::Resource(error) => Some(error),
             Self::Certificate(error) => Some(error),
-            _ => None,
+            Self::Processing(DigestError::Processing(error)) => Some(error),
+            Self::Unsupported
+            | Self::KeyMismatch
+            | Self::Processing(DigestError::OutputWidth { .. } | DigestError::Unstreamable) => None,
         }
     }
 }

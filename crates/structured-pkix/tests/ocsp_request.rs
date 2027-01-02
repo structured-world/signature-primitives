@@ -159,6 +159,7 @@ struct Provider {
     comparisons: Cell<usize>,
     fail: bool,
     unsupported: bool,
+    denied_hash: Option<Hash>,
     no_width: bool,
 }
 impl<W: Work> Verify<W> for Provider {
@@ -260,7 +261,7 @@ impl Digest<'_> for Provider {
 }
 impl AsnDigest<'_> for Provider {
     fn identity(&self, algorithm: Hash) -> Option<Hash> {
-        if self.unsupported {
+        if self.unsupported || self.denied_hash == Some(algorithm) {
             None
         } else {
             Some(algorithm)
@@ -401,6 +402,54 @@ fn complete_batch_preserves_nonce_original_entries_and_response_duplicates() {
     // A complete batch result needs storage before comparison callbacks run;
     // failure to retain it must not perform otherwise unnecessary callbacks.
     assert_eq!(provider.comparisons.get(), comparisons);
+}
+
+#[test]
+fn sent_sha256_id_selects_only_its_entries_in_mixed_responses() {
+    // RFC 9919 §3.2.1 allows both hashes. A SHA-256 client must not need
+    // SHA-1 support for an unrelated entry, even with the same serial.
+    let key = SigningKey::from_slice(&[3; 32]).unwrap();
+    let cert_bytes = cert(&key, b"A", false);
+    let parser = Parser::der(ample());
+    let cert = Certificate::read(&parser, &cert_bytes, 100).unwrap();
+    let strong = || id(&[1], seq(&[tlv(6, oid::SHA256.as_bytes())]), 32);
+    let legacy = || id(&[1], hash_algorithm(false), 20);
+    let bytes = seq(&[tbs(&[seq(&[strong()])], None, &[])]);
+    let request = OcspRequest::read(&parser, &bytes, 400).unwrap();
+    let provider = Provider {
+        denied_hash: Some(Hash::Sha1),
+        ..Provider::default()
+    };
+    for (ids, index) in [
+        (vec![legacy(), strong()], Some(1)),
+        (vec![strong(), legacy()], Some(0)),
+        (vec![strong(), legacy(), strong()], None),
+    ] {
+        let der = response(&key, &ids, None);
+        let mut reader = parser.read(&der, 700).unwrap();
+        let element = reader.next_element().unwrap().unwrap();
+        let basic = BasicResponse::read_element(&reader, &element).unwrap();
+        let SignatureAuthentication::Signed(signed) = basic
+            .authenticate_signature(
+                &cert,
+                EffectiveKey::standing(cert.tbs().public_key()),
+                &provider,
+                &provider,
+                &ample(),
+            )
+            .unwrap()
+        else {
+            panic!("expected authenticated response")
+        };
+        let bound = request.bind_response(signed, &provider, &ample()).unwrap();
+        match (index, bound.lookups()[0].lookup()) {
+            (Some(i), Lookup::Found(entry)) => {
+                assert!(std::ptr::eq(entry, &raw const basic.responses()[i]));
+            }
+            (None, Lookup::Ambiguous { .. }) => {}
+            other => panic!("unexpected lookup {other:?}"),
+        }
+    }
 }
 
 #[test]

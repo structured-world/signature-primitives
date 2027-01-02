@@ -1255,6 +1255,7 @@ version = "0.37.1"
 dependencies = [
  "ed25519-dalek",
  "p256",
+ "sha1",
  "sha2",
  "structured-asn1",
  "structured-cms",

@@ -35,6 +35,22 @@ struct Delta<'a> {
     metadata: DeltaMetadata<'a, 'a>,
 }
 
+/// Independent OCSP identification policies, separate from signature verification.
+pub struct OcspDigests<'d, K: ?Sized, D: ?Sized> {
+    /// SHA-1 of the responder public key for `byKey` only (RFC 6960 §4.2.1).
+    pub responder_key: &'d K,
+    /// Issuer name and key hashes selected by each `CertID` (RFC 6960 §4.1.1).
+    pub cert_id: &'d D,
+}
+
+impl<K: ?Sized, D: ?Sized> Copy for OcspDigests<'_, K, D> {}
+
+impl<K: ?Sized, D: ?Sized> Clone for OcspDigests<'_, K, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// Authenticate and assess every supplied artifact for this member. Multiple
 /// matching sources compete only after original issuer, scope and time binding.
 /// The caller chooses the trust anchor, authority candidates, verification
@@ -44,7 +60,8 @@ struct Delta<'a> {
 /// The artifact signature verifier, certificate path verifier and digest
 /// provider must account their transitive work. The responder's static path
 /// must cover the response's production time. Context supplies its path
-/// processing policy, bounds and recognizer.
+/// processing policy, bounds and recognizer. Use [`assess_with_ocsp_digests`]
+/// to select separate responder and certificate identification policies.
 pub fn assess<'p, 'a, 'd, V, F, D, P, W, R, E>(
     path: &'p CheckedPath<'a>,
     member: usize,
@@ -58,6 +75,43 @@ where
     E: Work,
     V: for<'s> Verify<Execution<'s>, Error = F>,
     P: Verify<E, Error = F>,
+    D: AsnDigest<'d> + ?Sized,
+    W: Watch,
+    R: Recognizer<E>,
+{
+    assess_with_ocsp_digests(
+        path,
+        member,
+        sources,
+        query,
+        context,
+        verifier,
+        OcspDigests {
+            responder_key: digest,
+            cert_id: digest,
+        },
+    )
+}
+
+/// Assess as in [`assess`] with independent OCSP digest providers.
+///
+/// Both providers account work and propagate callback failures. Certificate
+/// lookup uses the actual target without a sent request. Two matching entries
+/// remain ambiguous even when they use different hashes (RFC 9919 §3.2.1).
+pub fn assess_with_ocsp_digests<'p, 'a, 'd, V, F, K, D, P, W, R, E>(
+    path: &'p CheckedPath<'a>,
+    member: usize,
+    sources: &[Source<'_, 'a>],
+    query: &Query<'_>,
+    context: &ValidationContext<'a, '_, P, W, R, E>,
+    verifier: &V,
+    digests: OcspDigests<'d, K, D>,
+) -> Result<Assessment<'p, 'a>, F, D::Error, R::Error>
+where
+    E: Work,
+    V: for<'s> Verify<Execution<'s>, Error = F>,
+    P: Verify<E, Error = F>,
+    K: AsnDigest<'d, Error = D::Error> + ?Sized,
     D: AsnDigest<'d> + ?Sized,
     W: Watch,
     R: Recognizer<E>,
@@ -141,7 +195,7 @@ where
                 };
                 assess_response(
                     path, member, positions, response, &request, issuer, responders, query,
-                    context, verifier, digest,
+                    context, verifier, digests,
                 )?
             }
         };
@@ -470,7 +524,7 @@ fn combined<'a>(
     clippy::too_many_lines,
     reason = "keep signature, authority and target binding together for each original candidate"
 )]
-fn assess_response<'a, 'd, V, F, D, P, W, R, E>(
+fn assess_response<'a, 'd, V, F, K, D, P, W, R, E>(
     path: &CheckedPath<'a>,
     member: usize,
     positions: Sources,
@@ -481,9 +535,10 @@ fn assess_response<'a, 'd, V, F, D, P, W, R, E>(
     query: &Query<'_>,
     context: &ValidationContext<'a, '_, P, W, R, E>,
     verifier: &V,
-    digest: &'d D,
+    digests: OcspDigests<'d, K, D>,
 ) -> Result<Statement<'a>, F, D::Error, R::Error>
 where
+    K: AsnDigest<'d, Error = D::Error> + ?Sized,
     E: Work,
     V: for<'s> Verify<Execution<'s>, Error = F>,
     P: Verify<E, Error = F>,
@@ -510,7 +565,7 @@ where
             }
         };
         let authentication = response
-            .authenticate_signature(signer, key, verifier, digest, work)
+            .authenticate_signature(signer, key, verifier, digests.responder_key, work)
             .map_err(|error| match error {
                 ocsp::SignatureError::Processing(cause) => Error::Processing(cause),
                 ocsp::SignatureError::Verification(cause) => Error::Verification(cause),
@@ -570,7 +625,7 @@ where
             execution: work,
         };
         let outcome = scoped
-            .evaluate_with_target(request, &time, digest)
+            .evaluate_with_target(request, &time, digests.cert_id)
             .map_err(|error| match error {
                 CallbackError::Processing(cause) => Error::Processing(cause),
                 CallbackError::Callback(cause) => Error::Digest(cause),

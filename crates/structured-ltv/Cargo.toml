@@ -22,6 +22,7 @@ structured-pkix = { version = "0.37.1", path = "../structured-pkix", default-fea
 structured-cms = { version = "0.37.1", path = "../structured-cms", default-features = false }
 
 [dev-dependencies]
+sha1 = { version = "0.11", default-features = false }
 # Test-only fixed-curve oracles, using the same pinned engines as CMS tests.
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast"] }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }

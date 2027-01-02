@@ -15,7 +15,7 @@ use structured_pkix::{
 
 mod decide;
 mod evaluate;
-pub use evaluate::assess;
+pub use evaluate::{OcspDigests, assess, assess_with_ocsp_digests};
 
 /// Time bounds established for the signature by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

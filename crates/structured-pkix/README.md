@@ -650,6 +650,12 @@ explicit. Request-wide critical processing, responder authority, status,
 freshness and application acceptance remain distinct facts. Optional extensions
 other than nonce remain opaque; unknown critical demands are unsupported.
 
+For [mixed responses](https://www.rfc-editor.org/rfc/rfc9919.html#section-3.2.1),
+`find_id` and batch binding distinguish different well-formed hash algorithms
+before requesting provider support. A SHA-256 request can therefore match
+its entry alongside a SHA-1 entry for the same serial. Repeated matches
+remain ambiguous. Target-only lookup has no sent algorithm to select.
+
 Deferred request, signer and response work uses each original source ceiling
 and the current operation. Complete batch storage is admitted before comparison
 callbacks; failure drops all partial output. Nonce byte comparison funds both

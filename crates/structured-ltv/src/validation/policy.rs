@@ -312,7 +312,7 @@ const SCHEMES: [SchemeRule; 19] = [
 // function's end in Table D.1 enforced by HASHES. Its signature bindings are
 // RFC 3279 2.2.1/2.2.2/2.2.3 and RFC 4055 3.1. Other standalone hash rules
 // do not implicitly authorize a signature suite absent from this list.
-const SUITES: [SuiteRule<'static>; 7] = [
+const SUITES: [SuiteRule<'static>; 8] = [
     SuiteRule {
         family: Family::RsaPkcs1,
         key_bits: None,
@@ -355,30 +355,39 @@ const SUITES: [SuiteRule<'static>; 7] = [
         key_bits: None,
         hashes: &[Hash::Sha1],
     },
-    // TS 119 312 V2.1.1 clause 7.3 requires matching hash output and
-    // curve key sizes for its recommended ECDSA combinations.
-    SuiteRule {
-        family: Family::Ecdsa,
-        key_bits: Some(Bits { min: 256, max: 256 }),
-        hashes: &[Hash::Sha256, Hash::Sha3_256],
-    },
-    SuiteRule {
-        family: Family::Ecdsa,
-        key_bits: Some(Bits { min: 384, max: 384 }),
-        hashes: &[Hash::Sha384, Hash::Sha3_384],
-    },
-    SuiteRule {
-        family: Family::Ecdsa,
-        key_bits: Some(Bits { min: 512, max: 512 }),
-        hashes: &[Hash::Sha512, Hash::Sha3_512],
-    },
+    // TS 119 312 §6.2.2.3 Table 3 includes both brainpoolP512r1 and P-521.
+    ecdsa_suite(256),
+    ecdsa_suite(384),
+    ecdsa_suite(512),
+    ecdsa_suite(521),
 ];
+
+// Section 7.3 recommends equal widths. Table 4 lists the same six hashes
+// for ECDSA across curves, and Note 2 covers hashes longer than the key.
+const fn ecdsa_suite(bits: u32) -> SuiteRule<'static> {
+    SuiteRule {
+        family: Family::Ecdsa,
+        key_bits: Some(Bits {
+            min: bits,
+            max: bits,
+        }),
+        hashes: &[
+            Hash::Sha256,
+            Hash::Sha384,
+            Hash::Sha512,
+            Hash::Sha3_256,
+            Hash::Sha3_384,
+            Hash::Sha3_512,
+        ],
+    }
+}
 
 /// Named cryptographic constraints from ETSI TS 119 312 V2.1.1
 /// (2026-06), as ETSI EN 319 102-1 V1.4.1 5.1.4.3 points to through
 /// TS 119 172-1 Table A.2 row p.
 /// Covers the mechanisms represented by this module. The evaluator never
-/// selects the catalogue implicitly.
+/// selects the catalogue implicitly. For ECDSA the caller checks the named
+/// curve against Table 3 because a key size alone cannot identify a curve.
 pub const ETSI_TS_119_312_V2_1_1: Constraints<'static> = Constraints {
     hashes: &HASHES,
     schemes: &SCHEMES,

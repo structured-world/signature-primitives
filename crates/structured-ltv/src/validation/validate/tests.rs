@@ -1173,17 +1173,23 @@ fn signer_validity_precedes_revocation_issuer_validity() {
     assert_eq!(outcome.path, Some(0));
 }
 
-/// The named catalogue admits matching curve and digest strengths only.
+/// TS 119 312 §7.3 Table 4 admits unequal widths. An unlisted ECDSA
+/// hash must still produce a constraint failure in the validation report.
 #[test]
-fn ecdsa_suite_matches_the_curve_size() {
-    for (bits, accepted, rejected) in [
+fn ecdsa_validation_follows_the_listed_suites() {
+    for (bits, first, second) in [
         (256, Hash::Sha256, Hash::Sha384),
         (384, Hash::Sha384, Hash::Sha256),
         (512, Hash::Sha512, Hash::Sha384),
+        (521, Hash::Sha512, Hash::Sha3_512),
     ] {
         for (hash, expected) in [
-            (accepted, None),
-            (rejected, Some(SubIndication::CryptoConstraintsFailureNoPoe)),
+            (first, None),
+            (second, None),
+            (
+                Hash::Sha224,
+                Some(SubIndication::CryptoConstraintsFailureNoPoe),
+            ),
         ] {
             let materials = [Material {
                 hash: Some(hash),
